@@ -27,7 +27,7 @@ sys.path.insert(0, SCRIPT_DIR)
 
 from mcp_client import MCPClient
 from decomposition_first import build_prepare_field_plan, execute_plan_against_mcp
-from planning_lab.algorithms.decomposition import decompose_goal, final_output
+from planning.planning_lab.algorithms.decomposition import decompose_goal, final_output
 
 from config import get_llm_client
 
