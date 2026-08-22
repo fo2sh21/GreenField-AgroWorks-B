@@ -7,7 +7,12 @@ class MistralClient:
     def __init__(self, api_key: str = MISTRAL_API_KEY, model: str = MISTRAL_MODEL, api_url: str = MISTRAL_API_URL):
         self.api_key = api_key
         self.model = model
-        self.api_url = api_url
+        # Tolerate both full endpoint URLs and bare base URLs in config
+        # (e.g. "https://api.mistral.ai/v1" -> ".../v1/chat/completions")
+        if not api_url.rstrip("/").endswith("/chat/completions"):
+            self.api_url = api_url.rstrip("/") + "/chat/completions"
+        else:
+            self.api_url = api_url
 
     def chat(self, messages: list[dict], temperature: float = 0.0, max_tokens: int = 512) -> tuple[str, int]:
         if not self.api_key:

@@ -100,6 +100,44 @@ GENERATE_COMPLIANCE_REPORT_SCHEMA = {
     },
 }
 
+UPDATE_INVENTORY_SCHEMA = {
+    "name": "update_inventory",
+    "description": (
+        "Update the on-hand quantity for a chemical in inventory. "
+        "Write tool -- requires certified applicator role. Use a "
+        "negative quantity_delta to deduct stock after an approved "
+        "application, positive to add stock. Read-back of the new "
+        "quantity is returned."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "chemical_id": {
+                "type": "string",
+                "pattern": "^chem[0-9]+$",
+                "description": "Chemical whose inventory to update, e.g. 'chem2'.",
+            },
+            "quantity_delta": {
+                "type": "integer",
+                "description": (
+                    "Signed change to apply to quantity_on_hand, e.g. -10 "
+                    "deducts 10 units."
+                ),
+            },
+            "worker_id": {
+                "type": "string",
+                "description": "Certified worker authorizing the update, e.g. 'w2'.",
+            },
+            "reason": {
+                "type": "string",
+                "description": "Optional free-text reason for the adjustment.",
+            },
+        },
+        "required": ["chemical_id", "quantity_delta", "worker_id"],
+        "additionalProperties": False,
+    },
+}
+
 REQUEST_PESTICIDE_APPLICATION_SCHEMA = {
     "name": "request_pesticide_application",
     "description": (
@@ -348,4 +386,80 @@ def request_pesticide_application(args: dict, cursor: sqlite3.Cursor, worker_ses
         "request_date": today,
         "is_restricted": bool(is_restricted),
         "message": f"Application {application_id} created with Pending status. Awaiting approval from certified approver."
+    }
+
+
+def update_inventory(args: dict, cursor: sqlite3.Cursor, worker_session_role: str) -> dict:
+    """
+    Update inventory quantity for a chemical. Defensive write-tool: only
+    certified applicators can update inventory. Applies a signed delta to
+    Inventory.quantity_on_hand and refuses to drive stock negative.
+    """
+    if worker_session_role != "certified_applicator":
+        raise ValueError(f"Only certified applicators can update inventory. Current role: {worker_session_role}")
+
+    chemical_id_str = args.get("chemical_id")
+    quantity_delta = args.get("quantity_delta")
+    worker_id_str = args.get("worker_id")
+    reason = args.get("reason", "")
+
+    if not all([chemical_id_str, quantity_delta is not None, worker_id_str]):
+        raise ValueError("chemical_id, quantity_delta, and worker_id are required")
+    if not isinstance(quantity_delta, int) or isinstance(quantity_delta, bool):
+        raise ValueError(f"quantity_delta must be an integer, got: {quantity_delta!r}")
+    if quantity_delta == 0:
+        raise ValueError("quantity_delta must be non-zero")
+
+    try:
+        chemical_id = int(chemical_id_str.replace('chem', '')) if 'chem' in chemical_id_str else int(chemical_id_str)
+        worker_id = int(worker_id_str[1:]) if worker_id_str.startswith('w') else int(worker_id_str)
+    except (ValueError, IndexError):
+        raise ValueError(f"Invalid ID format(s): chemical_id={chemical_id_str}, worker_id={worker_id_str}")
+
+    cursor.execute("SELECT chemical_id FROM Chemicals WHERE chemical_id = ?", (chemical_id,))
+    if cursor.fetchone() is None:
+        raise ValueError(f"No such chemical: {chemical_id_str}")
+
+    cursor.execute("SELECT worker_id, is_certified FROM Workers WHERE worker_id = ?", (worker_id,))
+    worker_row = cursor.fetchone()
+    if worker_row is None:
+        raise ValueError(f"No such worker: {worker_id_str}")
+    if not worker_row[1]:
+        raise ValueError(f"Worker {worker_id_str} is not certified to update inventory")
+
+    cursor.execute(
+        "SELECT quantity_on_hand, unit FROM Inventory WHERE chemical_id = ?",
+        (chemical_id,),
+    )
+    inv_row = cursor.fetchone()
+    if inv_row is None:
+        raise ValueError(f"No inventory record for: {chemical_id_str}")
+
+    old_quantity, unit = inv_row
+    new_quantity = old_quantity + quantity_delta
+    if new_quantity < 0:
+        raise ValueError(
+            f"Update would drive inventory negative for {chemical_id_str}: "
+            f"{old_quantity} + ({quantity_delta}) < 0"
+        )
+
+    cursor.execute(
+        "UPDATE Inventory SET quantity_on_hand = ? WHERE chemical_id = ?",
+        (new_quantity, chemical_id),
+    )
+    cursor.connection.commit()
+
+    return {
+        "updated": True,
+        "chemical_id": f"chem{chemical_id}",
+        "worker_id": worker_id_str,
+        "previous_quantity": old_quantity,
+        "quantity_delta": quantity_delta,
+        "new_quantity": new_quantity,
+        "unit": unit,
+        "reason": reason,
+        "message": (
+            f"Inventory for chem{chemical_id} updated from {old_quantity} to "
+            f"{new_quantity} {unit} by worker {worker_id_str}."
+        ),
     }

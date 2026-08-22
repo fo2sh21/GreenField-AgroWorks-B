@@ -47,11 +47,13 @@ from tools_reads import (
     GET_INVENTORY_SCHEMA,
     GENERATE_COMPLIANCE_REPORT_SCHEMA,
     REQUEST_PESTICIDE_APPLICATION_SCHEMA,
+    UPDATE_INVENTORY_SCHEMA,
     STORE_EPISODIC_MEMORY_SCHEMA,
     FETCH_EPISODIC_MEMORY_SCHEMA,
     check_field_status,
     get_inventory,
     request_pesticide_application,
+    update_inventory,
     store_episodic_memory,
     fetch_episodic_memory,
 )
@@ -67,7 +69,7 @@ from mcp_server.rag.tool import (
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
 DB_DIR = os.path.join(PROJECT_ROOT, "db")
-DB_PATH = os.path.join(PROJECT_ROOT, "greenfield.db")
+DB_PATH = os.environ.get("GREENFIELD_DB_PATH") or os.path.join(PROJECT_ROOT, "greenfield.db")
 
 EPISODIC_MEMORY_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS EpisodicMemory (
@@ -200,7 +202,7 @@ READ_ONLY_TOOLS = [
     "fetch_episodic_memory",
     "store_episodic_memory",
 ]
-APPLICATOR_ONLY_TOOLS = ["request_pesticide_application"]
+APPLICATOR_ONLY_TOOLS = ["request_pesticide_application", "update_inventory"]
 
 
 def tools_for_role(role: str) -> list[str]:
@@ -454,7 +456,32 @@ async def handle_tools_call(
                     "id": request["id"],
                     "error": {"code": -32602, "message": str(e)}
                 }
-        
+
+        elif tool_name == "update_inventory":
+            # Defensive write-tool: verify session role before proceeding
+            if session.role != "certified_applicator":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {
+                        "code": -32602,
+                        "message": f"Only certified applicators can update inventory. Current role: {session.role}"
+                    }
+                }
+            try:
+                result = update_inventory(args, cursor, session.role)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": result
+                }
+            except ValueError as e:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {"code": -32602, "message": str(e)}
+                }
+
         else:
             return {
                 "jsonrpc": "2.0",
@@ -493,6 +520,7 @@ def _load_tool_definitions() -> list[dict]:
         GET_INVENTORY_SCHEMA,
         GENERATE_COMPLIANCE_REPORT_SCHEMA,
         REQUEST_PESTICIDE_APPLICATION_SCHEMA,
+        UPDATE_INVENTORY_SCHEMA,
         SEARCH_KNOWLEDGE_BASE_SCHEMA,
         DEEP_RESEARCH_SCHEMA,
         FETCH_EPISODIC_MEMORY_SCHEMA,

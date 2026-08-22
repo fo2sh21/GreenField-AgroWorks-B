@@ -10,3 +10,6 @@ langchain-mistralai
 langchain-openai
 pydantic
 networkx
+
+# Added for the state graph (state_graph/ folder -- LangGraph HITL flow)
+langgraph
