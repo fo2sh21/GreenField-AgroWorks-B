@@ -1,61 +1,102 @@
 """
-Runnable entry point for the GreenField AgroWorks state graph.
+Runnable entry points for GreenField state graphs (2 & 3) with optional checkpointing.
 
-Starts a real MCPClient against mcp_server/server.py (stdio), compiles
-the graph, runs one farmer report through it, prints the audit trail,
-and tears the server down. Used by the CLI demo; tests build their own
-client so they can point GREENFIELD_DB_PATH at a scratch database.
+Graph 2: End-of-Season Audit & Compliance Supervisor (Task Decomposition + RAG)
+Graph 3: Emergency Incident Response (RAG + Task Decomposition)
+
+Each runner starts a real MCPClient against mcp_server/server.py (stdio),
+optionally wraps the graph in AsyncSqliteSaver for persistence, and
+handles the HITL interrupt (human approval/review).
+
+Used by CLI demo; tests build their own client so they can point
+GREENFIELD_DB_PATH at a scratch database.
 """
 
 import asyncio
 import os
 import sys
+import uuid
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from agent.mcp_client import MCPClient
-from state_graph.graph import build_agro_graph
-from state_graph.state import initial_state
 
 
-async def run_farmer_report(
-    farmer_problem: str,
-    field_hint: str = "",
+async def run_graph2(
+    audit_request: str,
     decision_provider=None,
-    approver_worker_id: str = "w2",
-    max_loops: int = 3,
+    thread_id: str | None = None,
 ) -> dict:
-    """Run one full farmer-report flow against a live MCP server."""
+    """Run Graph 2 (Audit) — checkpointer is created *inside* the graph."""
+    from state_graph.graph2.audit_graph import build_graph2
+    from state_graph.graph2.audit_state import initial_state2
+
     client = MCPClient([sys.executable, os.path.join(PROJECT_ROOT, "mcp_server", "server.py")])
     await client.start()
     try:
-        graph = build_agro_graph()
-        state = initial_state(
-            f"{farmer_problem}{f' (field {field_hint})' if field_hint else ''}"
+        state = initial_state2(audit_request)
+        graph = build_graph2()  # inside: get_sync_checkpointer() + interrupt_before human_approval
+        return await graph.ainvoke(
+            state,
+            {"configurable": {"mcp_client": client, "decision_provider": decision_provider, "thread_id": thread_id or f"graph2-{uuid.uuid4().hex[:8]}"}},
         )
-        config = {
-            "configurable": {
-                "mcp_client": client,
-                "decision_provider": decision_provider,
-                "approver_worker_id": approver_worker_id,
-                "max_loops": max_loops,
-            }
-        }
-        return await graph.ainvoke(state, config)
     finally:
         await client.stop()
 
 
+async def run_graph3(
+    emergency_report: str,
+    decision_provider=None,
+    thread_id: str | None = None,
+) -> dict:
+    """Run Graph 3 (Emergency) — checkpointer is created *inside* the graph."""
+    from state_graph.graph3.emergency_graph import build_graph3
+    from state_graph.graph3.emergency_state import initial_state3
+
+    client = MCPClient([sys.executable, os.path.join(PROJECT_ROOT, "mcp_server", "server.py")])
+    await client.start()
+    try:
+        state = initial_state3(emergency_report)
+        graph = build_graph3()  # inside: get_sync_checkpointer() + interrupt_before human_review
+        return await graph.ainvoke(
+            state,
+            {"configurable": {"mcp_client": client, "decision_provider": decision_provider, "thread_id": thread_id or f"graph3-{uuid.uuid4().hex[:8]}"}},
+        )
+    finally:
+        await client.stop()
+
+
+# ── Legacy alias for Graph 1 (kept for backward compat, now no-op) ──
+async def run_farmer_report(*args, **kwargs):
+    raise RuntimeError("Graph 1 legacy runner removed — use run_graph2/run_graph3 or rebuild graph1 per new spec")
+
+
 async def _cli():
-    problem = input("Describe the problem: ").strip() or \
-        "Weeds are taking over my field and I need a treatment"
-    result = await run_farmer_report(problem)
+    print("\nGreenField AgroWorks — State Graphs Runner")
+    print("  [2] Graph 2: End-of-Season Audit & Compliance Supervisor")
+    print("  [3] Graph 3: Emergency Incident Response")
+    choice = input("Select graph [2/3]: ").strip()
+    if choice == "3":
+        report = input("Emergency report: ").strip() or "Chemical spill in field f1, worker exposure suspected"
+        # default provider approves all pending fields
+        async def approve_all(ctx):
+            return {fid: "approve" for fid in ctx.get("pending_fields", [])}
+        result = await run_graph3(report, decision_provider=approve_all)
+    else:
+        audit = input("Audit request: ").strip() or "End-of-season audit for all fields 2026-05-01 to 2026-08-01"
+        async def approve(ctx):
+            return {"decision": "approve", "note": "ok"}
+        result = await run_graph2(audit, decision_provider=approve)
 
-    from state_graph.display import print_audit_trail
-    print_audit_trail(result)
-
+    # pretty print
+    try:
+        from state_graph.display import print_audit_trail
+        print_audit_trail(result)
+    except Exception:
+        import json
+        print(json.dumps(result, indent=2, default=str)[:4000])
 
 if __name__ == "__main__":
     asyncio.run(_cli())
