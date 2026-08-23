@@ -1157,6 +1157,88 @@ Based on these findings, we wired the retrieval pipelines into the core MCP serv
 
 ---
 
+## Memory System — Episodic & Semantic Memory
+
+### Architecture
+
+```
+Short-term buffer (rolling, prunable)
+       │
+       ▼ (overflow)
+  PromoteOrDrop router ──keyword──▶ DROP
+       │
+       ▼ (promote)
+  EpisodicMemory (SQLite) ◀── store_episodic_memory MCP tool
+       │
+       ▼ (periodic consolidation)
+  ConsolidatedFacts (SQLite) ◀── store_semantic_memory MCP tool
+       │
+       ▼ (query)
+  query_semantic_memory MCP tool ──▶ any agent
+```
+
+### Components
+
+| Component | File | Purpose |
+|---|---|---|
+| **Scratchpad** | `memory/scratchpad.py` | Active working state (plan, sub-goal, working_state). In-memory only. |
+| **ShortTermBuffer** | `memory/short_term_buffer.py` | Rolling message buffer with pruning. Caps transcript length, masks old tool outputs. |
+| **PromoteOrDrop** | `memory/promote_or_drop.py` | Keyword-based router: drops routine items, promotes compliance/safety/incident items to episodic memory. |
+| **Consolidation** | `memory/consolidation.py` | Periodic pass over episodic memories. Produces versioned, conflict-resolved, expirable `ConsolidatedFact` records in SQLite. |
+| **Pruning** | `memory/pruning.py` | `mask_old_tool_outputs` — masks all but last N tool outputs. Decoupled from `context_eval/`. |
+
+### MCP Tools (accessible by any agent)
+
+| Tool | Description |
+|---|---|
+| `store_episodic_memory` | Persist an episodic memory with session scope, optional TTL |
+| `fetch_episodic_memory` | Retrieve memories by session or cross-session (`scope="all"`), keyword-filtered |
+| `cleanup_episodic_memory` | Delete memories by session, age, or source |
+| `query_semantic_memory` | Search consolidated facts by key/value keyword |
+| `store_semantic_memory` | Store or version-update a semantic fact |
+| `run_consolidation` | Trigger a consolidation pass (episodic → semantic) |
+
+### Schema
+
+**EpisodicMemory** — raw event memories:
+```sql
+EpisodicMemory(id, session_id, role, content, source, created_at, expires_at)
+INDEX idx_em_session ON(session_id)
+INDEX idx_em_created ON(created_at)
+INDEX idx_em_source ON(source)
+```
+
+**ConsolidatedFacts** — versioned semantic knowledge:
+```sql
+ConsolidatedFacts(id, fact_key UNIQUE, fact_value, version, active, last_updated, source, created_at)
+INDEX idx_cf_key ON(fact_key)
+INDEX idx_cf_active ON(active)
+```
+
+**FactHistory** — audit trail for consolidation:
+```sql
+FactHistory(id, fact_key FK, status, value, previous_value, source, resolution, created_at)
+INDEX idx_fh_key ON(fact_key)
+```
+
+### Consolidation Conflict Resolution
+
+When two episodes produce contradictory facts for the same key, the consolidation pass resolves by timestamp:
+- **Newer episode wins**: if the new episode's timestamp is after the existing fact's `last_updated`, the new value supersedes
+- **Existing wins**: if the episode is older, the existing value is retained
+- **No change**: if values are identical, no version bump
+
+Every resolution is recorded in `FactHistory` with status `superseded` and the resolution reason.
+
+### Self-RAG Validation
+
+`mcp_server/rag/self_rag_check.py` validates both RAG retrieval and memory recall:
+- **Relevance check**: query terms must overlap ≥30% with retrieved context
+- **Support check**: answer terms must appear in context (`None` answers fail the check)
+- **Memory recall filter**: `validate_memory_recall()` filters irrelevant memories before they reach the agent
+
+---
+
 ## Planning Agent — Decomposition & Method Routing
 
 This is a **separate agent** from `agent/agent.py`'s memory/RAG agent

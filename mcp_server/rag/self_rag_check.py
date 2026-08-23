@@ -11,12 +11,13 @@ from __future__ import annotations
 from typing import Any
 
 
-def _contains_relevant_terms(query: str, text: str) -> bool:
+def _contains_relevant_terms(query: str, text: str, min_overlap_ratio: float = 0.3) -> bool:
     query_terms = {term.lower() for term in query.replace("?", "").split() if term}
     text_terms = {term.lower() for term in text.replace("?", "").split() if term}
     if not query_terms:
         return True
-    return bool(query_terms & text_terms)
+    overlap = len(query_terms & text_terms)
+    return overlap / len(query_terms) >= min_overlap_ratio
 
 
 def _answer_is_supported(query: str, contexts: list[str], answer: str | None) -> bool:
@@ -24,7 +25,7 @@ def _answer_is_supported(query: str, contexts: list[str], answer: str | None) ->
         return False
 
     if answer is None:
-        return True  # Skip support check when no answer is provided
+        return False
 
     answer_terms = {term.lower() for term in answer.replace("?", "").split() if term}
     context_text = " ".join(contexts).lower()
@@ -41,57 +42,103 @@ def _answer_is_supported(query: str, contexts: list[str], answer: str | None) ->
     if not evidence_terms:
         return False
 
-    if any(term in context_text for term in {"rei", "re-entry", "chemical", "restricted", "approval", "buffer", "phi"}):
-        return bool(evidence_terms)
-
     return bool(evidence_terms)
 
 
 def validate_retrieval_and_answer(
     query: str,
     retrieved_contexts: list[str],
-    generated_answer: str,
+    generated_answer: str | None = None,
     source: str = "RAG",
+    min_overlap_ratio: float = 0.3,
 ) -> dict[str, Any]:
-    """Validate retrieved content and the generated answer for relevance/support."""
+    relevance_check = all(
+        _contains_relevant_terms(query, ctx, min_overlap_ratio)
+        for ctx in retrieved_contexts
+    ) if retrieved_contexts else False
 
-    relevance_check = bool(retrieved_contexts) and any(
-        _contains_relevant_terms(query, context) for context in retrieved_contexts
-    )
     support_check = _answer_is_supported(query, retrieved_contexts, generated_answer)
 
     passed = relevance_check and support_check
-    status = "passed" if passed else "blocked"
+
+    trace = []
+    if not relevance_check:
+        trace.append(f"Relevance check failed: query terms do not sufficiently overlap with retrieved contexts")
+    if not support_check:
+        if generated_answer is None:
+            trace.append("Support check failed: answer is None, cannot verify support")
+        else:
+            trace.append(f"Support check failed: answer terms not found in contexts")
 
     return {
-        "source": source,
         "passed": passed,
-        "status": status,
+        "status": "passed" if passed else "blocked",
         "relevance_check": relevance_check,
         "support_check": support_check,
-        "reason": (
-            "retrieval and answer are both supported"
-            if passed
-            else "retrieval or answer failed the relevance/support gate"
-        ),
-        "trace": [
-            f"{source}: relevance_check={relevance_check}",
-            f"{source}: support_check={support_check}",
-        ],
+        "source": source,
+        "trace": trace,
     }
 
 
 def validate_memory_recall_output(
     query: str,
     recalled_memories: list[str],
-    generated_answer: str,
+    generated_answer: str | None = None,
     source: str = "memory-recall",
+    min_overlap_ratio: float = 0.3,
 ) -> dict[str, Any]:
-    """Validate memory recall outputs using the same support gate."""
+    if not recalled_memories:
+        return {
+            "passed": False,
+            "status": "blocked",
+            "relevance_check": False,
+            "support_check": False,
+            "source": source,
+            "trace": ["No memories recalled"],
+        }
 
-    return validate_retrieval_and_answer(
-        query=query,
-        retrieved_contexts=recalled_memories,
-        generated_answer=generated_answer,
-        source=source,
+    relevance_check = all(
+        _contains_relevant_terms(query, mem, min_overlap_ratio)
+        for mem in recalled_memories
     )
+
+    support_check = _answer_is_supported(query, recalled_memories, generated_answer)
+
+    passed = relevance_check and support_check
+
+    return {
+        "passed": passed,
+        "status": "passed" if passed else "blocked",
+        "relevance_check": relevance_check,
+        "support_check": support_check,
+        "source": source,
+        "trace": [] if passed else ["Memory recall validation failed"],
+    }
+
+
+def validate_memory_recall(
+    query: str,
+    memories: list[dict[str, Any]],
+    min_overlap_ratio: float = 0.3,
+) -> dict[str, Any]:
+    """Filter recalled memories for relevance to the current query.
+
+    Returns only memories whose content overlaps with the query by at least
+    min_overlap_ratio of query terms.
+    """
+    relevant = []
+    filtered = []
+    for mem in memories:
+        content = mem.get("content", "")
+        if _contains_relevant_terms(query, content, min_overlap_ratio):
+            relevant.append(mem)
+        else:
+            filtered.append(mem)
+
+    return {
+        "passed": len(relevant) > 0,
+        "relevant_count": len(relevant),
+        "total_count": len(memories),
+        "relevant": relevant,
+        "filtered": filtered,
+    }

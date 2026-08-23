@@ -50,12 +50,20 @@ from tools_reads import (
     UPDATE_INVENTORY_SCHEMA,
     STORE_EPISODIC_MEMORY_SCHEMA,
     FETCH_EPISODIC_MEMORY_SCHEMA,
+    CLEANUP_EPISODIC_MEMORY_SCHEMA,
+    QUERY_SEMANTIC_MEMORY_SCHEMA,
+    STORE_SEMANTIC_MEMORY_SCHEMA,
+    RUN_CONSOLIDATION_SCHEMA,
     check_field_status,
     get_inventory,
     request_pesticide_application,
     update_inventory,
     store_episodic_memory,
     fetch_episodic_memory,
+    cleanup_episodic_memory,
+    query_semantic_memory,
+    store_semantic_memory,
+    run_consolidation,
 )
 
 from mcp_server.rag.tool import (
@@ -78,21 +86,56 @@ CREATE TABLE IF NOT EXISTS EpisodicMemory (
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     source TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    expires_at TEXT
 );
 """
+
+EPISODIC_MEMORY_MIGRATION_SQL = [
+    "ALTER TABLE EpisodicMemory ADD COLUMN expires_at TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_em_session ON EpisodicMemory(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_em_created ON EpisodicMemory(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_em_source ON EpisodicMemory(source)",
+    """CREATE TABLE IF NOT EXISTS ConsolidatedFacts (
+        id INTEGER PRIMARY KEY,
+        fact_key TEXT NOT NULL UNIQUE,
+        fact_value TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        active INTEGER NOT NULL DEFAULT 1,
+        last_updated TEXT NOT NULL,
+        source TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_cf_key ON ConsolidatedFacts(fact_key)",
+    "CREATE INDEX IF NOT EXISTS idx_cf_active ON ConsolidatedFacts(active)",
+    """CREATE TABLE IF NOT EXISTS FactHistory (
+        id INTEGER PRIMARY KEY,
+        fact_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        value TEXT,
+        previous_value TEXT,
+        source TEXT,
+        resolution TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (fact_key) REFERENCES ConsolidatedFacts(fact_key)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_fh_key ON FactHistory(fact_key)",
+]
 
 
 def _initialize_database_if_needed():
     """Initialize the database with schema and seed data if it doesn't exist."""
     if os.path.exists(DB_PATH):
-        # If the DB already exists from a prior run, migrate it to include
-        # the episodic memory table required by the new agent wiring.
         conn = sqlite3.connect(DB_PATH)
         conn.execute(EPISODIC_MEMORY_TABLE_SQL)
+        for migration in EPISODIC_MEMORY_MIGRATION_SQL:
+            try:
+                conn.execute(migration)
+            except sqlite3.OperationalError:
+                pass  # Column or index already exists
         conn.commit()
         conn.close()
-        return  # Database already exists and is up to date
+        return
     
     print(f"Initializing database at {DB_PATH}", file=sys.stderr)
     
@@ -201,6 +244,10 @@ READ_ONLY_TOOLS = [
     "deep_research_knowledge_base",
     "fetch_episodic_memory",
     "store_episodic_memory",
+    "cleanup_episodic_memory",
+    "query_semantic_memory",
+    "store_semantic_memory",
+    "run_consolidation",
 ]
 APPLICATOR_ONLY_TOOLS = ["request_pesticide_application", "update_inventory"]
 
@@ -431,7 +478,67 @@ async def handle_tools_call(
                     "id": request["id"],
                     "error": {"code": -32603, "message": str(e)}
                 }
-        
+
+        elif tool_name == "cleanup_episodic_memory":
+            try:
+                result = cleanup_episodic_memory(args, cursor)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": result
+                }
+            except Exception as e:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {"code": -32603, "message": str(e)}
+                }
+
+        elif tool_name == "query_semantic_memory":
+            try:
+                result = query_semantic_memory(args, cursor)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": result
+                }
+            except Exception as e:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {"code": -32603, "message": str(e)}
+                }
+
+        elif tool_name == "store_semantic_memory":
+            try:
+                result = store_semantic_memory(args, cursor)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": result
+                }
+            except Exception as e:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {"code": -32603, "message": str(e)}
+                }
+
+        elif tool_name == "run_consolidation":
+            try:
+                result = run_consolidation(args, cursor)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": result
+                }
+            except Exception as e:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {"code": -32603, "message": str(e)}
+                }
+
         elif tool_name == "request_pesticide_application":
             # Defensive write-tool: verify session role before proceeding
             if session.role != "certified_applicator":
@@ -525,6 +632,10 @@ def _load_tool_definitions() -> list[dict]:
         DEEP_RESEARCH_SCHEMA,
         FETCH_EPISODIC_MEMORY_SCHEMA,
         STORE_EPISODIC_MEMORY_SCHEMA,
+        CLEANUP_EPISODIC_MEMORY_SCHEMA,
+        QUERY_SEMANTIC_MEMORY_SCHEMA,
+        STORE_SEMANTIC_MEMORY_SCHEMA,
+        RUN_CONSOLIDATION_SCHEMA,
     ]
     return tools
 

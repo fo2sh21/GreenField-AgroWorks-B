@@ -171,16 +171,38 @@ REQUEST_PESTICIDE_APPLICATION_SCHEMA = {
 STORE_EPISODIC_MEMORY_SCHEMA = {
     "name": "store_episodic_memory",
     "description": (
-        "Persist a short-lived episodic memory from the buffer overflow router."
+        "Persist an episodic memory from a conversation, event, or buffer overflow. "
+        "Memories are stored with session scope and can optionally expire."
     ),
     "inputSchema": {
         "type": "object",
         "properties": {
-            "session_id": {"type": "string"},
-            "role": {"type": "string"},
-            "content": {"type": "string"},
-            "source": {"type": "string"},
-            "created_at": {"type": "string", "format": "date"},
+            "session_id": {
+                "type": "string",
+                "description": "Session or run identifier, e.g. 'graph1_weeds_f1'.",
+            },
+            "role": {
+                "type": "string",
+                "enum": ["user", "assistant", "system", "any", "buffer_overflow"],
+                "description": "Who or what produced this memory.",
+            },
+            "content": {
+                "type": "string",
+                "maxLength": 10000,
+                "description": "The memory content to persist.",
+            },
+            "source": {
+                "type": "string",
+                "description": "Origin of the memory, e.g. 'graph1_approval', 'buffer_overflow'.",
+            },
+            "created_at": {
+                "type": "string",
+                "description": "ISO date string (YYYY-MM-DD). Defaults to today.",
+            },
+            "expires_at": {
+                "type": "string",
+                "description": "ISO date string (YYYY-MM-DD) after which this memory is stale. Null means never expires.",
+            },
         },
         "required": ["session_id", "role", "content", "source"],
         "additionalProperties": False,
@@ -190,68 +212,352 @@ STORE_EPISODIC_MEMORY_SCHEMA = {
 FETCH_EPISODIC_MEMORY_SCHEMA = {
     "name": "fetch_episodic_memory",
     "description": (
-        "Fetch recent episodic memory items for a session, optionally filtered by query terms."
+        "Fetch recent episodic memory items, optionally filtered by query terms. "
+        "Use scope='session' (default) for same-session recall, scope='all' for cross-session."
     ),
     "inputSchema": {
         "type": "object",
         "properties": {
-            "session_id": {"type": "string"},
-            "query": {"type": "string"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+            "session_id": {
+                "type": "string",
+                "description": "Session identifier to scope results to. Required unless scope='all'.",
+            },
+            "query": {
+                "type": "string",
+                "description": "Optional keyword search — memories whose content contains any query word are returned first.",
+            },
+            "scope": {
+                "type": "string",
+                "enum": ["session", "all"],
+                "default": "session",
+                "description": "'session' filters by session_id. 'all' searches across all sessions.",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 50,
+                "default": 5,
+            },
         },
-        "required": ["session_id"],
+        "required": [],
+        "additionalProperties": False,
+    },
+}
+
+CLEANUP_EPISODIC_MEMORY_SCHEMA = {
+    "name": "cleanup_episodic_memory",
+    "description": (
+        "Delete episodic memories by session, age, or source. Returns the count of deleted rows."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "session_id": {
+                "type": "string",
+                "description": "Delete all memories for this session.",
+            },
+            "older_than_days": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Delete memories older than this many days.",
+            },
+            "source": {
+                "type": "string",
+                "description": "Delete memories with this source value.",
+            },
+        },
+        "required": [],
         "additionalProperties": False,
     },
 }
 
 
 def store_episodic_memory(args: dict, cursor: sqlite3.Cursor) -> dict:
-    session_id = args["session_id"]
-    role = args.get("role", "any")
-    content = args["content"]
-    source = args["source"]
+    session_id = str(args.get("session_id", "")).strip()
+    role = str(args.get("role", "any")).strip()
+    content = str(args.get("content", "")).strip()
+    source = str(args.get("source", "")).strip()
     created_at = args.get("created_at", date.today().isoformat())
+    expires_at = args.get("expires_at")
+
+    if not session_id:
+        return {"stored": False, "error": "session_id is required"}
+    if not content:
+        return {"stored": False, "error": "content is required"}
+    if len(content) > 10000:
+        return {"stored": False, "error": "content exceeds 10000 character limit"}
+    if not source:
+        return {"stored": False, "error": "source is required"}
+    if role not in ("user", "assistant", "system", "any", "buffer_overflow"):
+        return {"stored": False, "error": f"invalid role: {role!r}"}
 
     cursor.execute(
-        "INSERT INTO EpisodicMemory (session_id, role, content, source, created_at) VALUES (?, ?, ?, ?, ?)",
-        (session_id, role, content, source, created_at),
+        "INSERT INTO EpisodicMemory (session_id, role, content, source, created_at, expires_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (session_id, role, content, source, created_at, expires_at),
     )
     cursor.connection.commit()
-
-    return {
-        "stored": True,
-        "session_id": session_id,
-        "source": source,
-        "created_at": created_at,
-    }
+    return {"stored": True, "session_id": session_id}
 
 
 def fetch_episodic_memory(args: dict, cursor: sqlite3.Cursor) -> dict:
-    session_id = args["session_id"]
-    query = args.get("query", "").lower()
-    limit = int(args.get("limit", 5))
+    session_id = args.get("session_id", "")
+    query = args.get("query", "")
+    scope = args.get("scope", "session")
+    limit = args.get("limit", 5)
+
+    where_clauses = ["(expires_at IS NULL OR expires_at > datetime('now'))"]
+    params: list = []
+
+    if scope == "session" and session_id:
+        where_clauses.append("session_id = ?")
+        params.append(session_id)
 
     if query:
-        query_pattern = f"%{query}%"
-        cursor.execute(
-            "SELECT content, source, created_at FROM EpisodicMemory WHERE session_id = ? AND lower(content) LIKE ? ORDER BY id DESC LIMIT ?",
-            (session_id, query_pattern, limit),
-        )
-    else:
-        cursor.execute(
-            "SELECT content, source, created_at FROM EpisodicMemory WHERE session_id = ? ORDER BY id DESC LIMIT ?",
-            (session_id, limit),
-        )
+        keywords = [kw.strip().lower() for kw in query.split() if kw.strip()]
+        kw_conditions = " OR ".join(["LOWER(content) LIKE ?" for _ in keywords])
+        where_clauses.append(f"({kw_conditions})")
+        params.extend([f"%{kw}%" for kw in keywords])
+
+    where_sql = " AND ".join(where_clauses)
+    params.append(limit)
+
+    cursor.execute(
+        "SELECT id, session_id, role, content, source, created_at, expires_at "
+        "FROM EpisodicMemory "
+        f"WHERE {where_sql} "
+        "ORDER BY id DESC LIMIT ?",
+        params,
+    )
 
     rows = cursor.fetchall()
     memories = [
-        {"content": row[0], "source": row[1], "created_at": row[2]} for row in rows
+        {
+            "id": row[0],
+            "session_id": row[1],
+            "role": row[2],
+            "content": row[3],
+            "source": row[4],
+            "created_at": row[5],
+            "expires_at": row[6],
+        }
+        for row in rows
     ]
+    return {"memories": memories, "count": len(memories)}
 
-    return {
-        "session_id": session_id,
-        "memories": memories,
-    }
+
+def cleanup_episodic_memory(args: dict, cursor: sqlite3.Cursor) -> dict:
+    session_id = args.get("session_id")
+    older_than_days = args.get("older_than_days")
+    source = args.get("source")
+
+    if not session_id and not older_than_days and not source:
+        return {"deleted_count": 0, "error": "provide at least one filter: session_id, older_than_days, or source"}
+
+    where_clauses = []
+    params: list = []
+
+    if session_id:
+        where_clauses.append("session_id = ?")
+        params.append(session_id)
+    if older_than_days:
+        where_clauses.append("created_at < datetime('now', ?)")
+        params.append(f"-{int(older_than_days)} days")
+    if source:
+        where_clauses.append("source = ?")
+        params.append(source)
+
+    where_sql = " AND ".join(where_clauses)
+    cursor.execute(f"DELETE FROM EpisodicMemory WHERE {where_sql}", params)
+    deleted = cursor.rowcount
+    cursor.connection.commit()
+    return {"deleted_count": deleted}
+
+
+# ----------------------------------------------------------------------
+# Semantic memory (ConsolidatedFacts) tools
+# ----------------------------------------------------------------------
+
+QUERY_SEMANTIC_MEMORY_SCHEMA = {
+    "name": "query_semantic_memory",
+    "description": (
+        "Query consolidated semantic facts by key or value keyword. "
+        "Returns active facts with version and timestamp."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Keyword to search for in fact_key or fact_value.",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 50,
+                "default": 5,
+            },
+        },
+        "required": ["query"],
+        "additionalProperties": False,
+    },
+}
+
+STORE_SEMANTIC_MEMORY_SCHEMA = {
+    "name": "store_semantic_memory",
+    "description": (
+        "Store or update a consolidated semantic fact. "
+        "If the key exists, the version is incremented and history is recorded."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "key": {
+                "type": "string",
+                "description": "Fact identifier, e.g. 'chemical:herbicide_x:rei'.",
+            },
+            "value": {
+                "type": "string",
+                "description": "The fact value, e.g. 'REI 48h'.",
+            },
+            "source": {
+                "type": "string",
+                "description": "Origin of this fact, e.g. 'consolidation', 'manual'.",
+            },
+        },
+        "required": ["key", "value", "source"],
+        "additionalProperties": False,
+    },
+}
+
+RUN_CONSOLIDATION_SCHEMA = {
+    "name": "run_consolidation",
+    "description": (
+        "Run a periodic consolidation pass over episodic memories. "
+        "Extracts facts, resolves conflicts, and persists to semantic memory."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "max_age_days": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 90,
+                "description": "Only consolidate episodes from the last N days.",
+            },
+        },
+        "required": [],
+        "additionalProperties": False,
+    },
+}
+
+
+def query_semantic_memory(args: dict, cursor: sqlite3.Cursor) -> dict:
+    query = str(args.get("query", "")).strip()
+    limit = args.get("limit", 5)
+
+    if not query:
+        return {"facts": [], "count": 0, "error": "query is required"}
+
+    keywords = [kw.strip().lower() for kw in query.split() if kw.strip()]
+    if not keywords:
+        return {"facts": [], "count": 0}
+
+    conditions = " OR ".join(
+        ["(LOWER(fact_key) LIKE ? OR LOWER(fact_value) LIKE ?)" for _ in keywords]
+    )
+    params: list = []
+    for kw in keywords:
+        params.extend([f"%{kw}%", f"%{kw}%"])
+    params.append(limit)
+
+    cursor.execute(
+        "SELECT fact_key, fact_value, version, active, last_updated, source "
+        "FROM ConsolidatedFacts "
+        f"WHERE active = 1 AND ({conditions}) "
+        "ORDER BY last_updated DESC LIMIT ?",
+        params,
+    )
+
+    rows = cursor.fetchall()
+    facts = [
+        {
+            "key": row[0],
+            "value": row[1],
+            "version": row[2],
+            "active": bool(row[3]),
+            "last_updated": row[4],
+            "source": row[5],
+        }
+        for row in rows
+    ]
+    return {"facts": facts, "count": len(facts)}
+
+
+def store_semantic_memory(args: dict, cursor: sqlite3.Cursor) -> dict:
+    from datetime import datetime, timezone
+
+    key = str(args.get("key", "")).strip()
+    value = str(args.get("value", "")).strip()
+    source = str(args.get("source", "")).strip()
+
+    if not key:
+        return {"stored": False, "error": "key is required"}
+    if not value:
+        return {"stored": False, "error": "value is required"}
+    if not source:
+        return {"stored": False, "error": "source is required"}
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    cursor.execute(
+        "SELECT fact_key, fact_value, version, active, last_updated "
+        "FROM ConsolidatedFacts WHERE fact_key = ?",
+        (key,),
+    )
+    existing = cursor.fetchone()
+
+    if existing is None:
+        cursor.execute(
+            "INSERT INTO ConsolidatedFacts (fact_key, fact_value, version, active, last_updated, source, created_at) "
+            "VALUES (?, ?, 1, 1, ?, ?, ?)",
+            (key, value, now_iso, source, now_iso),
+        )
+        cursor.execute(
+            "INSERT INTO FactHistory (fact_key, status, value, previous_value, source, resolution, created_at) "
+            "VALUES (?, 'created', ?, NULL, ?, 'manual-store', ?)",
+            (key, value, source, now_iso),
+        )
+        cursor.connection.commit()
+        return {"stored": True, "key": key, "version": 1}
+
+    prev_value = existing[1]
+    prev_version = existing[2]
+
+    if prev_value == value:
+        return {"stored": True, "key": key, "version": prev_version, "unchanged": True}
+
+    new_version = prev_version + 1
+    cursor.execute(
+        "UPDATE ConsolidatedFacts SET fact_value = ?, version = ?, last_updated = ?, source = ? "
+        "WHERE fact_key = ?",
+        (value, new_version, now_iso, source, key),
+    )
+    cursor.execute(
+        "INSERT INTO FactHistory (fact_key, status, value, previous_value, source, resolution, created_at) "
+        "VALUES (?, 'superseded', ?, ?, ?, 'manual-update', ?)",
+        (key, value, prev_value, source, now_iso),
+    )
+    cursor.connection.commit()
+    return {"stored": True, "key": key, "version": new_version}
+
+
+def run_consolidation(args: dict, cursor: sqlite3.Cursor) -> dict:
+    from memory.consolidation import run_periodic_consolidation
+
+    max_age_days = args.get("max_age_days", 90)
+    result = run_periodic_consolidation(cursor.connection, max_age_days=max_age_days)
+    return result
 
 
 def check_field_status(args: dict, cursor: sqlite3.Cursor) -> dict:

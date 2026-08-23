@@ -31,6 +31,24 @@ class SelfRAGCheckTests(unittest.TestCase):
         self.assertFalse(result["passed"])
         self.assertEqual(result["status"], "blocked")
 
+    def test_blocks_when_answer_is_none(self):
+        result = validate_retrieval_and_answer(
+            query="What is the REI?",
+            retrieved_contexts=["REI is 48 hours"],
+            generated_answer=None,
+        )
+        self.assertFalse(result["passed"])
+        self.assertFalse(result["support_check"])
+
+    def test_passes_when_all_aligned(self):
+        result = validate_retrieval_and_answer(
+            query="What is the REI for Herbicide X?",
+            retrieved_contexts=["The REI for Herbicide X is 48 hours"],
+            generated_answer="The re-entry interval for Herbicide X is 48 hours",
+        )
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["status"], "passed")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -86,5 +86,38 @@ CREATE TABLE EpisodicMemory (
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     source TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_em_session ON EpisodicMemory(session_id);
+CREATE INDEX IF NOT EXISTS idx_em_created ON EpisodicMemory(created_at);
+CREATE INDEX IF NOT EXISTS idx_em_source ON EpisodicMemory(source);
+
+CREATE TABLE ConsolidatedFacts (
+    id INTEGER PRIMARY KEY,
+    fact_key TEXT NOT NULL UNIQUE,
+    fact_value TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    active INTEGER NOT NULL DEFAULT 1,
+    last_updated TEXT NOT NULL,
+    source TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_cf_key ON ConsolidatedFacts(fact_key);
+CREATE INDEX IF NOT EXISTS idx_cf_active ON ConsolidatedFacts(active);
+
+CREATE TABLE FactHistory (
+    id INTEGER PRIMARY KEY,
+    fact_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    value TEXT,
+    previous_value TEXT,
+    source TEXT,
+    resolution TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (fact_key) REFERENCES ConsolidatedFacts(fact_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_fh_key ON FactHistory(fact_key);
