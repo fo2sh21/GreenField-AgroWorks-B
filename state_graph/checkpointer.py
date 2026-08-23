@@ -17,8 +17,19 @@ import sqlite3
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+try:
+    from langgraph.checkpoint.sqlite import SqliteSaver  # type: ignore
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver  # type: ignore
+
+    _HAS_SQLITE = True
+except Exception:  # langgraph-checkpoint-sqlite not installed
+    try:
+        from langgraph.checkpoint.memory import InMemorySaver as SqliteSaver  # type: ignore
+    except Exception:
+        SqliteSaver = None  # type: ignore
+
+    AsyncSqliteSaver = None  # type: ignore
+    _HAS_SQLITE = False
 
 _DB_PATH = os.environ.get("GREENFIELD_CHECKPOINT_DB") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -30,14 +41,27 @@ _DB_PATH = os.environ.get("GREENFIELD_CHECKPOINT_DB") or os.path.join(
 os.makedirs(os.path.dirname(_DB_PATH), exist_ok=True)
 
 
-def get_sync_checkpointer() -> SqliteSaver:
+def get_sync_checkpointer():
     """Sync checkpointer for use *inside* graph definitions."""
-    conn = sqlite3.connect(_DB_PATH, check_same_thread=False)
-    return SqliteSaver(conn)
+    if _HAS_SQLITE and SqliteSaver is not None:
+        try:
+            conn = sqlite3.connect(_DB_PATH, check_same_thread=False)
+            return SqliteSaver(conn)
+        except Exception:
+            pass
+    # fallback: no persistence — graphs will compile without checkpoint/interrupt
+    return None
 
 
 @asynccontextmanager
-async def get_checkpointer() -> AsyncIterator[AsyncSqliteSaver]:
+async def get_checkpointer():
     """Async checkpointer for runner/tests that want an explicit context."""
-    async with AsyncSqliteSaver.from_conn_string(_DB_PATH) as saver:
-        yield saver
+    if _HAS_SQLITE and AsyncSqliteSaver is not None:
+        try:
+            async with AsyncSqliteSaver.from_conn_string(_DB_PATH) as saver:
+                yield saver
+                return
+        except Exception:
+            pass
+    # fallback: no persistence
+    yield None

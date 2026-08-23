@@ -40,9 +40,14 @@ def format_crop(crop: dict) -> str:
     return f"{crop.get('field_id', '?')} - {crop.get('site_name', '?')} | {crop.get('crop', '?')} ({crop.get('crop_stage', '?')}) | last treatment: {last}{last_chem}"
 
 def format_recommendation(rec: dict) -> str:
-    out = [_wrapped(rec.get("recommendation", ""))]
+    text = rec.get("recommendation") or rec.get("rationale") or ""
+    out = [_wrapped(text)]
     out.append("")
     out.append(f"  Chemical : {rec.get('chemical_id', '?')}      Quantity to apply: {rec.get('quantity_to_use', '?')}")
+    if rec.get("field_id"):
+        out.append(f"  Field    : {rec.get('field_id')}")
+    if rec.get("rationale") and rec.get("rationale") != text:
+        out.append(f"  Rationale: {rec.get('rationale')}")
     grounding = rec.get("grounding")
     if grounding:
         out.append("  Grounding:")
@@ -144,9 +149,13 @@ def print_audit_trail(result: dict) -> None:
             print(f"  APPROVED & APPLIED after {loops} rejection(s)")
             print(f"  Inventory change : {format_inventory(update)}")
             rec = result.get("recommendation") or {}
-            print(f"  Treatment        : {rec.get('chemical_id', '?')} x{rec.get('quantity_to_use', '?')}")
+            print(f"  Treatment        : {rec.get('chemical_id', '?')} x{rec.get('quantity_to_use', '?')} on {rec.get('field_id','?')}")
+            summary = rec.get("recommendation") or rec.get("rationale") or ""
             print("  Summary          :", end=" ")
-            print(textwrap.fill(rec.get("recommendation", ""), width=WIDTH - 21, subsequent_indent=" " * 21).strip())
+            print(textwrap.fill(summary, width=WIDTH - 21, subsequent_indent=" " * 21).strip())
+            if rec.get("rationale") and rec.get("rationale") != summary:
+                print("  Rationale        :", end=" ")
+                print(textwrap.fill(rec.get("rationale",""), width=WIDTH - 21, subsequent_indent=" " * 21).strip())
         elif decision == "approve":
             print("  APPROVED but no inventory write was recorded")
         else:

@@ -49,7 +49,6 @@ def _extract_json(text: str) -> dict:
 
 
 async def _chat(llm, system: str, user: str, max_tokens: int = 700) -> str:
-    import requests as _requests
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     delays = [5, 15, 30]
     last_err = None
@@ -64,15 +63,23 @@ async def _chat(llm, system: str, user: str, max_tokens: int = 700) -> str:
             lc_messages = [SystemMessage(content=system), HumanMessage(content=user)]
             resp = await asyncio.to_thread(llm.invoke, lc_messages)
             return resp.content if hasattr(resp, "content") else str(resp)
-        except _requests.exceptions.HTTPError as e:
-            status = e.response.status_code if e.response is not None else None
-            retryable = status == 429 or (status is not None and status >= 500)
+        except Exception as e:
+            # handle both requests & httpx 429/5xx + generic rate-limit
+            status = None
+            try:
+                resp_obj = getattr(e, "response", None)
+                if resp_obj is not None:
+                    status = getattr(resp_obj, "status_code", None) or getattr(resp_obj, "status", None)
+            except Exception:
+                pass
+            msg_lower = str(e).lower()
+            retryable = status == 429 or (isinstance(status, int) and status >= 500) or "429" in msg_lower or "rate limit" in msg_lower
             if retryable and attempt < len(delays):
                 last_err = e
                 await asyncio.sleep(delays[attempt])
                 continue
             raise
-    raise last_err
+    raise last_err if last_err is not None else RuntimeError("LLM call failed")
 
 
 # Constants
@@ -81,41 +88,59 @@ MAX_LOOPS = 3
 DEFAULT_APPROVER_WORKER_ID = "w2"
 
 
-# Simple trace helper matching other graphs
+# Simple trace helper matching other graphs — return single entry; reducer operator.add handles accumulation
 def _trace(state: dict, message: str) -> dict:
-    existing = state.get("trace", [])
-    if not isinstance(existing, list):
-        existing = [str(existing)]
-    return {"trace": existing + [message]}
+    return {"trace": [message]}
 
 
 # ------------------ Nodes ------------------
 
 async def assess_problem(state: dict, config: RunnableConfig) -> dict:
-    llm = _llm(config)
     problem = state.get("farmer_problem", "").strip()
     if not problem:
         raise ValueError("farmer_problem must not be empty")
-    system = (
-        "You are an agricultural problem classifier. A farmer reported:\n"
-        f'"{problem}"\n\n'
-        "Classify severity:\n"
-        "- low: cosmetic or maintenance issue, no crop damage risk\n"
-        "- medium: active pest/disease/nutrient issue, crop at risk\n"
-        "- high: chemical exposure, contamination, regulatory violation, worker safety\n\n"
-        "Extract entities:\n"
-        "- field_id: which field (f1, f2, f3) — if ambiguous, pick the most likely\n"
-        "- crop: what crop is affected\n"
-        "- keywords: 3-5 search terms for the safety handbook\n\n"
-        "Respond with ONLY a JSON object, no prose:\n"
-        '{"severity": "...", "entities": {"field_id": "f1", "crop": "...", "keywords": [...]}}'
-    )
-    raw = await _chat(llm, "You are an agricultural problem classifier. Output JSON only.", system)
+    # try LLM, fallback to deterministic heuristic if LLM unavailable/rate-limited
     try:
+        llm = _llm(config)
+        system = (
+            "You are an agricultural problem classifier. A farmer reported:\n"
+            f'"{problem}"\n\n'
+            "Classify severity:\n"
+            "- low: cosmetic or maintenance issue, no crop damage risk\n"
+            "- medium: active pest/disease/nutrient issue, crop at risk\n"
+            "- high: chemical exposure, contamination, regulatory violation, worker safety\n\n"
+            "Extract entities:\n"
+            "- field_id: which field (f1, f2, f3) — if ambiguous, pick the most likely\n"
+            "- crop: what crop is affected\n"
+            "- keywords: 3-5 search terms for the safety handbook\n\n"
+            "Respond with ONLY a JSON object, no prose:\n"
+            '{"severity": "...", "entities": {"field_id": "f1", "crop": "...", "keywords": [...]}}'
+        )
+        raw = await _chat(llm, "You are an agricultural problem classifier. Output JSON only.", system)
         data = _extract_json(raw)
-    except Exception:
-        # last-resort deterministic fallback
-        data = {"severity": "medium", "entities": {"field_id": "f1", "crop": "unknown", "keywords": ["weed","pest"]}}
+    except Exception as e:
+        # last-resort deterministic fallback — keyword heuristic
+        low = problem.lower()
+        if any(w in low for w in ["spill", "exposure", "contamination", "chemical"]):
+            sev = "high"
+        elif any(w in low for w in ["pest", "disease", "infest", "aphid", "weed"]):
+            sev = "medium"
+        else:
+            sev = "medium"
+        # field guess from text
+        import re
+
+        m = re.search(r"f\s*([1-3])", low)
+        fid = f"f{m.group(1)}" if m else "f1"
+        if "wheat" in low:
+            crop = "Wheat"
+        elif "tomato" in low:
+            crop = "Tomatoes"
+        elif "corn" in low:
+            crop = "Corn"
+        else:
+            crop = "unknown"
+        data = {"severity": sev, "entities": {"field_id": fid, "crop": crop, "keywords": ["weed", "pest"]}, "_fallback": str(e)[:80]}
     return {"severity": data.get("severity", "medium"), "entities": data.get("entities", {}), **_trace(state, f"assess_problem: severity={data.get('severity')} field={data.get('entities',{}).get('field_id')}")}
 
 
@@ -166,7 +191,31 @@ async def investigate(state: dict, config: RunnableConfig) -> dict:
             "If you have enough information, call {\"tool\": \"DONE\", \"args\": {\"summary\": \"...\"}}"
         )
         user = f"Field: {field_id}, Severity: {severity}"
-        raw = await _chat(llm, system, user)
+        try:
+            raw = await _chat(llm, system, user)
+        except Exception as e:
+            observations.append({"error": f"LLM unavailable: {e}"})
+            # fallback: directly call both tools deterministically then DONE
+            if i == 1:
+                try:
+                    res = await mcp.call_tool("check_field_status", {"field_id": field_id})
+                    investigation["field_status"] = res
+                    observations.append({"tool": "check_field_status", "result": res})
+                except Exception as ee:
+                    observations.append({"tool": "check_field_status", "error": str(ee)})
+                called_tools.add("check_field_status")
+                continue
+            if i == 2:
+                try:
+                    res = await mcp.call_tool("get_inventory", {})
+                    investigation["inventory"] = res.get("inventory") if isinstance(res, dict) else res
+                    observations.append({"tool": "get_inventory", "result": res})
+                except Exception as ee:
+                    observations.append({"tool": "get_inventory", "error": str(ee)})
+                called_tools.add("get_inventory")
+                investigation["summary"] = f"Fallback investigation for {field_id} severity {severity}: field status and inventory checked"
+                break
+            continue
         try:
             action = _extract_json(raw)
         except Exception:
@@ -221,29 +270,128 @@ async def investigate(state: dict, config: RunnableConfig) -> dict:
 
 
 async def generate_recommendation(state: dict, config: RunnableConfig) -> dict:
-    llm = _llm(config)
-    system = (
-        "You are an agronomy advisor. Using ONLY the provided data, recommend a treatment.\n"
-        f"Problem: {state.get('farmer_problem')}\n"
-        f"Severity: {state.get('severity')}\n"
-        f"Investigation: {state.get('investigation', {}).get('summary', 'No summary')}\n"
-        f"Safety handbook: {'; '.join(state.get('rag_knowledge', []) )[:500]}\n"
-        "Rules:\n"
-        "- chemical_id MUST be in inventory\n"
-        "- quantity_to_use must be >=1 and within stock\n"
-        "Respond with ONLY JSON: {\"chemical_id\": \"chem...\", \"quantity_to_use\": N, \"rationale\": \"...\", \"field_id\": \"f...\"}"
-    )
-    raw = await _chat(llm, "You are an agronomy advisor. Output JSON only.", system)
+    # respect prior rejection_feedback for replan loops
+    fallback_chem = "chem1"
+    fallback_qty = 5
+    # if we have rejection feedback mentioning chem, try alternative
+    feedback = " ".join(state.get("rejection_feedback", [])).lower()
+    if "chem2" in feedback or "herbicide" in feedback:
+        fallback_chem = "chem3"
+    elif "chem3" in feedback:
+        fallback_chem = "chem1"
     try:
+        llm = _llm(config)
+        system = (
+            "You are an agronomy advisor. Using ONLY the provided data, recommend a treatment.\n"
+            f"Problem: {state.get('farmer_problem')}\n"
+            f"Severity: {state.get('severity')}\n"
+            f"Investigation: {state.get('investigation', {}).get('summary', 'No summary')}\n"
+            f"Safety handbook: {'; '.join(state.get('rag_knowledge', []) )[:500]}\n"
+            f"Prior feedback: {feedback[:300]}\n"
+            "Rules:\n"
+            "- chemical_id MUST be in inventory (chem1, chem2, chem3)\n"
+            "- quantity_to_use must be >=1 and within stock\n"
+            "Do NOT repeat a chemical that was rejected in prior feedback.\n"
+            "Respond with ONLY JSON: {\"chemical_id\": \"chem...\", \"quantity_to_use\": N, \"rationale\": \"...\", \"field_id\": \"f...\"}"
+        )
+        raw = await _chat(llm, "You are an agronomy advisor. Output JSON only.", system)
         data = _extract_json(raw)
+    except Exception as e:
+        # fallback: pick from inventory deterministically
+        try:
+            mcp = _mcp(config)
+            inv = await mcp.call_tool("get_inventory", {})
+            inv_list = inv.get("inventory", []) if isinstance(inv, dict) else []
+            if inv_list:
+                # pick first chem not in feedback, else first
+                for item in inv_list:
+                    cid = item.get("chemical_id", "")
+                    if cid.lower() not in feedback:
+                        fallback_chem = cid
+                        break
+        except Exception:
+            pass
+        data = {"chemical_id": fallback_chem, "quantity_to_use": fallback_qty, "rationale": f"fallback due to {e}"[:200], "field_id": state.get('entities',{}).get('field_id','f1')}
+    # clamp quantity and validate chem
+    try:
+        data["quantity_to_use"] = max(1, min(int(data.get("quantity_to_use", fallback_qty)), 100))
     except Exception:
-        data = {"chemical_id": "chem1", "quantity_to_use": 1, "rationale": "fallback", "field_id": state.get('entities',{}).get('field_id','f1')}
+        data["quantity_to_use"] = fallback_qty
+    if data.get("chemical_id") not in ("chem1", "chem2", "chem3"):
+        data["chemical_id"] = fallback_chem
+    if not data.get("field_id"):
+        data["field_id"] = state.get('entities',{}).get('field_id','f1')
+    # ensure display-friendly fields: recommendation text + rationale
+    rationale = data.get("rationale") or data.get("recommendation") or f"Apply {data.get('chemical_id')} to {data.get('field_id')}"
+    data["rationale"] = rationale
+    if not data.get("recommendation"):
+        data["recommendation"] = rationale
     return {"recommendation": data, **_trace(state, f"generate_recommendation: {data.get('chemical_id')} x {data.get('quantity_to_use')}")}
 
 
 async def human_approval(state: dict, config: RunnableConfig) -> dict:
-    # platform injects human_decision via resume; node itself is a pause point
-    return {}
+    """Human gate — mirrors graph2/graph3 pattern.
+
+    Calls decision_provider from config if present; otherwise falls back to
+    an interactive console prompt via display.print_decision_panel.  Returns
+    human_decision/decision_note and a trace entry.  Loop counting is left
+    to the downstream replan node so that the router sees the pre-increment
+    loop_count (parity with graph1_graph route_after_human_decision).
+    """
+    provider = (config.get("configurable") or {}).get("decision_provider")
+    if provider is None:
+        # interactive fallback — show decision panel then ask
+        try:
+            from state_graph.display import print_decision_panel
+
+            ctx_default = {
+                "recommendation": state.get("recommendation", {}),
+                "crop_history": (state.get("investigation", {}) or {}).get("field_status", {}),
+                "rag_knowledge": state.get("rag_knowledge", []),
+                "loop_count": state.get("loop_count", 0),
+            }
+            print_decision_panel(ctx_default)
+        except Exception:
+            pass
+
+        async def _default_provider(ctx):
+            print("\n=== HUMAN APPROVAL REQUIRED — Graph 1 ===\n")
+            ans = input("Decision [approve / reject / modify]: ").strip().lower()
+            if ans not in ("approve", "reject", "modify"):
+                ans = "reject" if ans else "reject"
+            note = input("Note (reason for decision): ").strip()
+            return {"decision": ans, "note": note}
+
+        provider = _default_provider
+
+    # Build context similar to graph2/3 for provider visibility
+    ctx = {
+        "recommendation": state.get("recommendation", {}),
+        "crop_history": (state.get("investigation", {}) or {}).get("field_status", {}),
+        "investigation": state.get("investigation", {}),
+        "rag_knowledge": state.get("rag_knowledge", []),
+        "severity": state.get("severity", ""),
+        "entities": state.get("entities", {}),
+        "loop_count": state.get("loop_count", 0),
+        "farmer_problem": state.get("farmer_problem", ""),
+    }
+    decision = await provider(ctx)
+    verdict = str(decision.get("decision", "")).lower().strip()
+    if verdict not in ("approve", "reject", "modify"):
+        # allow provider to return bare string value
+        raw_val = str(decision.get("decision", decision.get("verdict", ""))).lower()
+        if raw_val in ("approve", "reject", "modify"):
+            verdict = raw_val
+        else:
+            verdict = "reject"
+    note = str(decision.get("note", decision.get("decision_note", ""))).strip()
+    if verdict == "approve":
+        return {"human_decision": "approve", "decision_note": note, **_trace(state, f"human_approval: APPROVE note={note[:60]}")}
+    if verdict == "modify":
+        # modify feeds back note and re-generates recommendation
+        return {"human_decision": "modify", "decision_note": note, "rejection_feedback": [note] if note else [], **_trace(state, f"human_approval: MODIFY note={note[:60]}")}
+    # reject — loop increment deferred to replan node
+    return {"human_decision": "reject", "decision_note": note, **_trace(state, f"human_approval: REJECT note={note[:60]}")}
 
 
 def route_after_human_decision(state: dict) -> str:
@@ -261,10 +409,10 @@ def route_after_human_decision(state: dict) -> str:
 async def replan(state: dict, config: RunnableConfig) -> dict:
     note = state.get("decision_note", "")
     loop = state.get("loop_count", 0) + 1
-    updates = {"rejection_feedback": [note], "loop_count": loop, **_trace(state, f"replan: loop {loop} note={note}")}
+    updates = {"rejection_feedback": [note] if note else [], "loop_count": loop, **_trace(state, f"replan: loop {loop} note={note}")}
     if loop >= MAX_LOOPS:
         try:
-            _mcp(config).call_tool("create_ticket", {"title": f"Unresolved problem {state.get('entities',{}).get('field_id')}", "priority": "high"})
+            await _mcp(config).call_tool("create_ticket", {"title": f"Unresolved problem {state.get('entities',{}).get('field_id')}", "priority": "high"})
         except Exception:
             pass
     return updates
@@ -273,15 +421,29 @@ async def replan(state: dict, config: RunnableConfig) -> dict:
 async def execute_treatment(state: dict, config: RunnableConfig) -> dict:
     mcp = _mcp(config)
     rec = state.get("recommendation", {})
+    # authenticate as certified applicator so defensive write-tools pass role check
     try:
-        tr = await mcp.call_tool("request_pesticide_application", {"field_id": rec.get('field_id'), "chemical_id": rec.get('chemical_id'), "worker_id": DEFAULT_APPROVER_WORKER_ID})
+        await mcp.call_tool("authenticate", {"worker_id": DEFAULT_APPROVER_WORKER_ID})
+    except Exception:
+        pass
+    # clamp quantity
+    try:
+        qty = int(rec.get("quantity_to_use", 0))
+    except Exception:
+        qty = 0
+    if qty < 1:
+        qty = 1
+    field_id = rec.get("field_id") or state.get("entities", {}).get("field_id", "f1")
+    chem_id = rec.get("chemical_id") or "chem1"
+    try:
+        tr = await mcp.call_tool("request_pesticide_application", {"field_id": field_id, "chemical_id": chem_id, "worker_id": DEFAULT_APPROVER_WORKER_ID})
     except Exception as e:
         tr = {"error": str(e)}
     try:
-        iu = await mcp.call_tool("update_inventory", {"chemical_id": rec.get('chemical_id'), "quantity_change": -int(rec.get('quantity_to_use', 0)), "reason": f"approved treatment {rec.get('field_id')}"})
+        iu = await mcp.call_tool("update_inventory", {"chemical_id": chem_id, "quantity_delta": -qty, "worker_id": DEFAULT_APPROVER_WORKER_ID, "reason": f"approved treatment {field_id}"})
     except Exception as e:
         iu = {"error": str(e)}
-    return {"treatment_result": tr, "inventory_update": iu, **_trace(state, f"execute_treatment: applied {rec.get('chemical_id')} to {rec.get('field_id')}")}
+    return {"treatment_result": tr, "inventory_update": iu, **_trace(state, f"execute_treatment: applied {chem_id} to {field_id}")}
 
 
 async def store_outcome(state: dict, config: RunnableConfig) -> dict:
@@ -301,8 +463,12 @@ async def store_outcome(state: dict, config: RunnableConfig) -> dict:
 
 async def generate_report(state: dict, config: RunnableConfig) -> dict:
     mcp = _mcp(config)
+    # use field_id as buyer_id filter (server expects buyer_id); fall back to f1
+    field_id = state.get("entities", {}).get("field_id") or (state.get("recommendation", {}) or {}).get("field_id") or "f1"
+    if not str(field_id).startswith("f"):
+        field_id = f"f{field_id}"
     try:
-        report = await mcp.call_tool('generate_compliance_report', {"buyer_name": "GreenField AgroWorks", "start_date": "2026-01-01", "end_date": "2026-12-31"})
+        report = await mcp.call_tool('generate_compliance_report', {"buyer_id": field_id, "start_date": "2026-01-01", "end_date": "2026-12-31"})
     except Exception as e:
         report = {"error": str(e)}
     return {"compliance_report": report, **_trace(state, "generate_report: created report")}

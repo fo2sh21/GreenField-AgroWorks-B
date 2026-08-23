@@ -57,18 +57,24 @@ def build_graph1(checkpointer=None):
         "execute_treatment": "execute_treatment",
         "replan": "replan",
         "generate_recommendation": "generate_recommendation",
+        "generate_report": "generate_report",
     })
 
     g.add_edge("execute_treatment", "store_outcome")
     g.add_edge("store_outcome", "generate_report")
     g.add_edge("generate_report", END)
+    # replan loops back to generate a fresh recommendation with feedback
+    g.add_edge("replan", "generate_recommendation")
 
     if checkpointer is not None:
         return g.compile(checkpointer=checkpointer, interrupt_before=["human_approval"])
     try:
-        return g.compile(checkpointer=get_sync_checkpointer(), interrupt_before=["human_approval"])
+        cp = get_sync_checkpointer()
+        if cp is not None:
+            return g.compile(checkpointer=cp, interrupt_before=["human_approval"])
     except Exception:
-        return g.compile()
+        pass
+    return g.compile()
 
 
 build_agricultural_problem_reporter = build_graph1
