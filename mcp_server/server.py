@@ -120,6 +120,46 @@ EPISODIC_MEMORY_MIGRATION_SQL = [
         FOREIGN KEY (fact_key) REFERENCES ConsolidatedFacts(fact_key)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_fh_key ON FactHistory(fact_key)",
+    """CREATE TABLE IF NOT EXISTS Tickets (
+        ticket_id INTEGER PRIMARY KEY,
+        graph_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        priority TEXT NOT NULL DEFAULT 'normal',
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        assigned_to TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        resolved_at TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_tickets_status ON Tickets(status)",
+    "CREATE INDEX IF NOT EXISTS idx_tickets_graph ON Tickets(graph_id)",
+    """CREATE TABLE IF NOT EXISTS HITLTasks (
+        task_id INTEGER PRIMARY KEY,
+        graph_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        checkpoint_id TEXT,
+        node_name TEXT NOT NULL,
+        task_type TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        decision TEXT,
+        decision_note TEXT,
+        created_at TEXT NOT NULL,
+        completed_at TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_hittl_status ON HITLTasks(status)",
+    "CREATE INDEX IF NOT EXISTS idx_hittl_run ON HITLTasks(run_id)",
+    """CREATE TABLE IF NOT EXISTS Conversations (
+        message_id INTEGER PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        graph_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_conv_run ON Conversations(run_id)",
 ]
 
 

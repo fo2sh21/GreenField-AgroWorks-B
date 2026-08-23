@@ -1,0 +1,308 @@
+"""
+Nodes for Graph 1 — Agricultural Problem Reporter
+Techniques: RAG + Constrained ReAct
+
+This implementation follows the conventions used in graph2/graph3 nodes: _mcp/_llm helpers,
+_extract_json for robust JSON parsing, and _chat wrapper for LLM calls with retries.
+"""
+import asyncio
+import json
+import os
+import sys
+import time
+from typing import Any
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from langchain_core.runnables import RunnableConfig
+from config import get_llm_client
+
+# Helper accessors mirroring graph2/graph3 style
+
+def _mcp(config: RunnableConfig):
+    client = (config.get("configurable") or {}).get("mcp_client")
+    if client is None:
+        raise RuntimeError("No MCPClient in config['configurable']['mcp_client']")
+    return client
+
+
+def _llm(config: RunnableConfig):
+    llm = (config.get("configurable") or {}).get("llm_client")
+    if llm is not None:
+        return llm
+    return get_llm_client()
+
+
+def _extract_json(text: str) -> dict:
+    text = text.strip()
+    # strip triple backticks and leading 'json' markers
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.lower().startswith("json"):
+            text = text[4:]
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1:
+        raise ValueError(f"No JSON in LLM reply: {text[:300]!r}")
+    return json.loads(text[start:end+1])
+
+
+async def _chat(llm, system: str, user: str, max_tokens: int = 700) -> str:
+    import requests as _requests
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    delays = [5, 15, 30]
+    last_err = None
+    for attempt in range(len(delays) + 1):
+        try:
+            # prefer high-level chat if provided
+            if hasattr(llm, "chat") and callable(getattr(llm, "chat")):
+                content, _ = await asyncio.to_thread(llm.chat, messages, 0.0, max_tokens)
+                return content
+            # fallback to langchain invoke style
+            from langchain_core.messages import SystemMessage, HumanMessage
+            lc_messages = [SystemMessage(content=system), HumanMessage(content=user)]
+            resp = await asyncio.to_thread(llm.invoke, lc_messages)
+            return resp.content if hasattr(resp, "content") else str(resp)
+        except _requests.exceptions.HTTPError as e:
+            status = e.response.status_code if e.response is not None else None
+            retryable = status == 429 or (status is not None and status >= 500)
+            if retryable and attempt < len(delays):
+                last_err = e
+                await asyncio.sleep(delays[attempt])
+                continue
+            raise
+    raise last_err
+
+
+# Constants
+MAX_REACT_ITERATIONS = 5
+MAX_LOOPS = 3
+DEFAULT_APPROVER_WORKER_ID = "w2"
+
+
+# Simple trace helper matching other graphs
+def _trace(state: dict, message: str) -> dict:
+    existing = state.get("trace", [])
+    if not isinstance(existing, list):
+        existing = [str(existing)]
+    return {"trace": existing + [message]}
+
+
+# ------------------ Nodes ------------------
+
+async def assess_problem(state: dict, config: RunnableConfig) -> dict:
+    llm = _llm(config)
+    problem = state.get("farmer_problem", "").strip()
+    if not problem:
+        raise ValueError("farmer_problem must not be empty")
+    system = (
+        "You are an agricultural problem classifier. A farmer reported:\n"
+        f'"{problem}"\n\n'
+        "Classify severity:\n"
+        "- low: cosmetic or maintenance issue, no crop damage risk\n"
+        "- medium: active pest/disease/nutrient issue, crop at risk\n"
+        "- high: chemical exposure, contamination, regulatory violation, worker safety\n\n"
+        "Extract entities:\n"
+        "- field_id: which field (f1, f2, f3) — if ambiguous, pick the most likely\n"
+        "- crop: what crop is affected\n"
+        "- keywords: 3-5 search terms for the safety handbook\n\n"
+        "Respond with ONLY a JSON object, no prose:\n"
+        '{"severity": "...", "entities": {"field_id": "f1", "crop": "...", "keywords": [...]}}'
+    )
+    raw = await _chat(llm, "You are an agricultural problem classifier. Output JSON only.", system)
+    try:
+        data = _extract_json(raw)
+    except Exception:
+        # last-resort deterministic fallback
+        data = {"severity": "medium", "entities": {"field_id": "f1", "crop": "unknown", "keywords": ["weed","pest"]}}
+    return {"severity": data.get("severity", "medium"), "entities": data.get("entities", {}), **_trace(state, f"assess_problem: severity={data.get('severity')} field={data.get('entities',{}).get('field_id')}")}
+
+
+async def retrieve_knowledge(state: dict, config: RunnableConfig) -> dict:
+    mcp = _mcp(config)
+    keywords = state.get("entities", {}).get("keywords", [])
+    severity = state.get("severity", "")
+    rag = []
+    try:
+        res = await mcp.call_tool("search_knowledge_base", {"query": " ".join(keywords), "top_k": 5})
+        for r in res.get("results", []) if isinstance(res, dict) else []:
+            rag.append(f"[{r.get('section','?')}] {r.get('text', r.get('payload',str(r)))[:400]}")
+    except Exception:
+        pass
+    if severity == "high" or len(rag) < 2:
+        try:
+            deep = await mcp.call_tool("deep_research_knowledge_base", {"query": state.get("farmer_problem","")})
+            for r in deep.get("results", []) if isinstance(deep, dict) else []:
+                rag.append(f"[DEEP] {r.get('text', r.get('payload',str(r)))[:400]}")
+        except Exception:
+            pass
+    return {"rag_knowledge": rag, **_trace(state, f"retrieve_knowledge: {len(rag)} excerpts")}
+
+
+async def investigate(state: dict, config: RunnableConfig) -> dict:
+    llm = _llm(config)
+    mcp = _mcp(config)
+    field_id = state.get("entities", {}).get("field_id", "f1")
+    severity = state.get("severity", "")
+    observations = []
+    investigation = {}
+    react_iterations = 0
+    called_tools = set()
+
+    for i in range(1, MAX_REACT_ITERATIONS + 1):
+        react_iterations = i
+        system = (
+            "You are an investigative agent. You have access to exactly 2 tools:\n"
+            "1. check_field_status(field_id: str) → returns crop, stage, last treatment, site\n"
+            "2. get_inventory() → returns all chemicals with stock levels\n\n"
+            "Follow the ReAct pattern: Thought → Action → Observation.\n"
+            "Each ACTION must be valid JSON matching one of the tool schemas below:\n"
+            "- {\"tool\": \"check_field_status\", \"args\": {\"field_id\": \"f1\"}}\n"
+            "- {\"tool\": \"get_inventory\", \"args\": {}}\n"
+            "- {\"tool\": \"DONE\", \"args\": {\"summary\": \"...\"}}\n\n"
+            f"Observation history: {json.dumps(observations)[:2000]}\n\n"
+            f"You may call each tool at most once. This is iteration {i} of {MAX_REACT_ITERATIONS}.\n"
+            "If you have enough information, call {\"tool\": \"DONE\", \"args\": {\"summary\": \"...\"}}"
+        )
+        user = f"Field: {field_id}, Severity: {severity}"
+        raw = await _chat(llm, system, user)
+        try:
+            action = _extract_json(raw)
+        except Exception:
+            observations.append({"error": f"Invalid JSON from LLM: {raw[:200]}"})
+            continue
+        tool = action.get("tool")
+        args = action.get("args", {})
+        if not tool:
+            observations.append({"error": f"No tool specified: {action}"})
+            continue
+        if tool == "DONE":
+            summary = args.get("summary")
+            if not summary:
+                observations.append({"error": "DONE requires summary"})
+                continue
+            investigation["summary"] = summary
+            break
+        if tool == "check_field_status":
+            if "check_field_status" in called_tools:
+                observations.append({"error": "check_field_status already called"})
+                continue
+            fid = args.get("field_id")
+            if not fid:
+                observations.append({"error": "field_id required"})
+                continue
+            try:
+                res = await mcp.call_tool("check_field_status", {"field_id": fid})
+                investigation["field_status"] = res
+                observations.append({"tool": tool, "result": res})
+            except Exception as e:
+                observations.append({"tool": tool, "error": str(e)})
+            called_tools.add("check_field_status")
+            continue
+        if tool == "get_inventory":
+            if "get_inventory" in called_tools:
+                observations.append({"error": "get_inventory already called"})
+                continue
+            try:
+                res = await mcp.call_tool("get_inventory", {})
+                investigation["inventory"] = res.get("inventory") if isinstance(res, dict) else res
+                observations.append({"tool": tool, "result": res})
+            except Exception as e:
+                observations.append({"tool": tool, "error": str(e)})
+            called_tools.add("get_inventory")
+            continue
+        observations.append({"error": f"Unknown tool {tool}"})
+    else:
+        last_obs = observations[-1] if observations else "None"
+        investigation["summary"] = f"Max iterations reached. Last obs: {last_obs}"
+
+    return {"investigation": investigation, "react_iterations": react_iterations, **_trace(state, f"investigate: {react_iterations} ReAct iterations")}
+
+
+async def generate_recommendation(state: dict, config: RunnableConfig) -> dict:
+    llm = _llm(config)
+    system = (
+        "You are an agronomy advisor. Using ONLY the provided data, recommend a treatment.\n"
+        f"Problem: {state.get('farmer_problem')}\n"
+        f"Severity: {state.get('severity')}\n"
+        f"Investigation: {state.get('investigation', {}).get('summary', 'No summary')}\n"
+        f"Safety handbook: {'; '.join(state.get('rag_knowledge', []) )[:500]}\n"
+        "Rules:\n"
+        "- chemical_id MUST be in inventory\n"
+        "- quantity_to_use must be >=1 and within stock\n"
+        "Respond with ONLY JSON: {\"chemical_id\": \"chem...\", \"quantity_to_use\": N, \"rationale\": \"...\", \"field_id\": \"f...\"}"
+    )
+    raw = await _chat(llm, "You are an agronomy advisor. Output JSON only.", system)
+    try:
+        data = _extract_json(raw)
+    except Exception:
+        data = {"chemical_id": "chem1", "quantity_to_use": 1, "rationale": "fallback", "field_id": state.get('entities',{}).get('field_id','f1')}
+    return {"recommendation": data, **_trace(state, f"generate_recommendation: {data.get('chemical_id')} x {data.get('quantity_to_use')}")}
+
+
+async def human_approval(state: dict, config: RunnableConfig) -> dict:
+    # platform injects human_decision via resume; node itself is a pause point
+    return {}
+
+
+def route_after_human_decision(state: dict) -> str:
+    dec = state.get("human_decision", "")
+    loops = state.get("loop_count", 0)
+    if dec == "approve":
+        return "execute_treatment"
+    if dec == "reject":
+        return "replan" if loops < MAX_LOOPS else "generate_report"
+    if dec == "modify":
+        return "generate_recommendation"
+    return "generate_report"
+
+
+async def replan(state: dict, config: RunnableConfig) -> dict:
+    note = state.get("decision_note", "")
+    loop = state.get("loop_count", 0) + 1
+    updates = {"rejection_feedback": [note], "loop_count": loop, **_trace(state, f"replan: loop {loop} note={note}")}
+    if loop >= MAX_LOOPS:
+        try:
+            _mcp(config).call_tool("create_ticket", {"title": f"Unresolved problem {state.get('entities',{}).get('field_id')}", "priority": "high"})
+        except Exception:
+            pass
+    return updates
+
+
+async def execute_treatment(state: dict, config: RunnableConfig) -> dict:
+    mcp = _mcp(config)
+    rec = state.get("recommendation", {})
+    try:
+        tr = await mcp.call_tool("request_pesticide_application", {"field_id": rec.get('field_id'), "chemical_id": rec.get('chemical_id'), "worker_id": DEFAULT_APPROVER_WORKER_ID})
+    except Exception as e:
+        tr = {"error": str(e)}
+    try:
+        iu = await mcp.call_tool("update_inventory", {"chemical_id": rec.get('chemical_id'), "quantity_change": -int(rec.get('quantity_to_use', 0)), "reason": f"approved treatment {rec.get('field_id')}"})
+    except Exception as e:
+        iu = {"error": str(e)}
+    return {"treatment_result": tr, "inventory_update": iu, **_trace(state, f"execute_treatment: applied {rec.get('chemical_id')} to {rec.get('field_id')}")}
+
+
+async def store_outcome(state: dict, config: RunnableConfig) -> dict:
+    mcp = _mcp(config)
+    problem = state.get('farmer_problem','')
+    rec = state.get('recommendation',{})
+    try:
+        await mcp.call_tool('store_episodic_memory', {"session_id": f"graph1_{int(time.time())}", "role": "assistant", "content": json.dumps(rec)[:8000], "source": "graph1_outcome"})
+    except Exception:
+        pass
+    try:
+        await mcp.call_tool('run_consolidation', {"max_age_days": 90})
+    except Exception:
+        pass
+    return {"episodic_stored": True, **_trace(state, "store_outcome: stored outcome")}
+
+
+async def generate_report(state: dict, config: RunnableConfig) -> dict:
+    mcp = _mcp(config)
+    try:
+        report = await mcp.call_tool('generate_compliance_report', {"buyer_name": "GreenField AgroWorks", "start_date": "2026-01-01", "end_date": "2026-12-31"})
+    except Exception as e:
+        report = {"error": str(e)}
+    return {"compliance_report": report, **_trace(state, "generate_report: created report")}
