@@ -160,6 +160,20 @@ EPISODIC_MEMORY_MIGRATION_SQL = [
         created_at TEXT NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS idx_conv_run ON Conversations(run_id)",
+    """CREATE TABLE IF NOT EXISTS ToolRegistry (
+        tool_name TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        roles TEXT NOT NULL DEFAULT '["field_hand","certified_applicator"]',
+        description TEXT,
+        updated_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS RAGDocuments (
+        doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL UNIQUE,
+        filename TEXT NOT NULL,
+        chunk_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    )""",
 ]
 
 
@@ -175,6 +189,22 @@ def _initialize_database_if_needed():
                 pass  # Column or index already exists
         conn.commit()
         conn.close()
+        # re-index any persisted RAG uploads that are not already in memory
+        try:
+            from mcp_server.rag.knowledge_base import index_document
+            up_dir = os.path.join(os.path.dirname(__file__), "rag", "data", "uploads")
+            if os.path.isdir(up_dir):
+                for fname in os.listdir(up_dir):
+                    fpath = os.path.join(up_dir, fname)
+                    if os.path.isfile(fpath):
+                        try:
+                            with open(fpath, "r", encoding="utf-8") as f: text=f.read()
+                            # avoid double-index if already present
+                            from mcp_server.rag.knowledge_base import keyword_store as _ks
+                            if not any(r.metadata.get("source")==fname for r in _ks._records):
+                                index_document(source_name=fname, text=text, prefix=fname)
+                        except: pass
+        except: pass
         return
     
     print(f"Initializing database at {DB_PATH}", file=sys.stderr)
@@ -291,11 +321,98 @@ READ_ONLY_TOOLS = [
 ]
 APPLICATOR_ONLY_TOOLS = ["request_pesticide_application", "update_inventory"]
 
+# Admin-managed overrides: tool_name -> {enabled, roles}
+_TOOL_REGISTRY_CACHE: dict[str, dict] = {}
+_TOOL_REGISTRY_LOADED = False
 
-def tools_for_role(role: str) -> list[str]:
-    if role == "certified_applicator":
-        return READ_ONLY_TOOLS + APPLICATOR_ONLY_TOOLS
-    return READ_ONLY_TOOLS
+def _ensure_tool_registry(cursor: sqlite3.Cursor | None = None):
+    global _TOOL_REGISTRY_LOADED, _TOOL_REGISTRY_CACHE
+    if _TOOL_REGISTRY_LOADED:
+        return
+    close = False
+    if cursor is None:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        close = True
+    try:
+        cursor.execute("SELECT tool_name, enabled, roles FROM ToolRegistry")
+        rows = cursor.fetchall()
+        for name, enabled, roles_json in rows:
+            try:
+                roles = json.loads(roles_json) if roles_json else []
+            except Exception:
+                roles = []
+            _TOOL_REGISTRY_CACHE[name] = {"enabled": bool(enabled), "roles": roles}
+        _TOOL_REGISTRY_LOADED = True
+        # seed if empty
+        if not rows:
+            now = __import__("datetime").datetime.utcnow().isoformat()
+            defaults = []
+            for n in READ_ONLY_TOOLS:
+                defaults.append((n, 1, json.dumps(["field_hand","certified_applicator"]), f"read tool {n}", now))
+            for n in APPLICATOR_ONLY_TOOLS:
+                defaults.append((n, 1, json.dumps(["certified_applicator"]), f"write tool {n}", now))
+            for rec in defaults:
+                try:
+                    cursor.execute("INSERT OR IGNORE INTO ToolRegistry (tool_name, enabled, roles, description, updated_at) VALUES (?,?,?,?,?)", rec)
+                except Exception:
+                    pass
+            if close:
+                cursor.connection.commit()
+            _TOOL_REGISTRY_LOADED = False
+            _ensure_tool_registry(cursor)
+    except sqlite3.OperationalError:
+        pass
+    finally:
+        if close:
+            cursor.connection.close()
+
+def _is_tool_enabled(tool_name: str, cursor: sqlite3.Cursor | None = None) -> bool:
+    _ensure_tool_registry(cursor)
+    if tool_name in _TOOL_REGISTRY_CACHE:
+        return _TOOL_REGISTRY_CACHE[tool_name]["enabled"]
+    return True
+
+def _tool_roles(tool_name: str, cursor: sqlite3.Cursor | None = None) -> list[str]:
+    _ensure_tool_registry(cursor)
+    if tool_name in _TOOL_REGISTRY_CACHE:
+        return _TOOL_REGISTRY_CACHE[tool_name]["roles"]
+    if tool_name in APPLICATOR_ONLY_TOOLS:
+        return ["certified_applicator"]
+    return ["field_hand","certified_applicator"]
+
+def set_tool_enabled(tool_name: str, enabled: bool, cursor: sqlite3.Cursor) -> dict:
+    now = __import__("datetime").datetime.utcnow().isoformat()
+    roles = _tool_roles(tool_name, cursor)
+    cursor.execute("INSERT INTO ToolRegistry (tool_name, enabled, roles, description, updated_at) VALUES (?,?,?,?,?) ON CONFLICT(tool_name) DO UPDATE SET enabled=?, updated_at=?",
+                   (tool_name, int(enabled), json.dumps(roles), f"tool {tool_name}", now, int(enabled), now))
+    cursor.connection.commit()
+    _TOOL_REGISTRY_CACHE[tool_name] = {"enabled": bool(enabled), "roles": roles}
+    return {"tool_name": tool_name, "enabled": bool(enabled)}
+
+def tools_for_role(role: str, cursor: sqlite3.Cursor | None = None) -> list[str]:
+    # dynamic: filter by enabled and role membership
+    all_candidates = READ_ONLY_TOOLS + APPLICATOR_ONLY_TOOLS
+    out = []
+    for t in all_candidates:
+        if not _is_tool_enabled(t, cursor):
+            continue
+        roles = _tool_roles(t, cursor)
+        if role in roles or (role == "certified_applicator" and "certified_applicator" in roles):
+            # field_hand sees only tools with field_hand role
+            if role == "field_hand" and "field_hand" not in roles:
+                continue
+            out.append(t)
+        elif role not in roles and t in READ_ONLY_TOOLS and _is_tool_enabled(t, cursor):
+            # fallback: read tools enabled for all
+            if "field_hand" in roles:
+                out.append(t)
+    # dedupe preserve order
+    seen=set(); res=[]
+    for x in out:
+        if x not in seen:
+            seen.add(x); res.append(x)
+    return res
 
 
 # ------------------------------------------------------------------
@@ -376,6 +493,18 @@ async def handle_tools_call(
     args = params.get("arguments", {})
     # Progress token per MCP spec: it's in params._meta, not top-level
     progress_token = params.get("_meta", {}).get("progressToken")
+
+    # Tool registry enforcement: disabled tools cannot be called even if client cached them
+    if tool_name not in ("authenticate", "admin_add_tool", "admin_remove_tool", "admin_list_tools", "admin_rag_list", "admin_rag_upload", "admin_rag_delete"):
+        if not _is_tool_enabled(tool_name, cursor):
+            return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32601, "message": f"Tool disabled by admin: {tool_name}"}}
+        # role check via registry as well
+        roles = _tool_roles(tool_name, cursor)
+        if session.role not in roles:
+            # allow certified to call field_hand tools, but not vice versa
+            if not (session.role == "certified_applicator" and "certified_applicator" in roles or "field_hand" in roles):
+                if tool_name in APPLICATOR_ONLY_TOOLS or "certified_applicator" in roles:
+                    return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32602, "message": f"Tool {tool_name} not allowed for role {session.role}"}}
     
     try:
         if tool_name == "authenticate":
@@ -629,6 +758,82 @@ async def handle_tools_call(
                     "error": {"code": -32602, "message": str(e)}
                 }
 
+        elif tool_name == "admin_list_tools":
+            try:
+                _ensure_tool_registry(cursor)
+                cursor.execute("SELECT tool_name, enabled, roles, description, updated_at FROM ToolRegistry ORDER BY tool_name")
+                rows = cursor.fetchall()
+                tools = [{"tool_name": r[0], "enabled": bool(r[1]), "roles": json.loads(r[2]) if r[2] else [], "description": r[3], "updated_at": r[4]} for r in rows]
+                return {"jsonrpc": "2.0", "id": request["id"], "result": {"tools": tools}}
+            except Exception as e:
+                return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603, "message": str(e)}}
+        elif tool_name == "admin_add_tool":
+            try:
+                tname = args.get("tool_name")
+                if not tname:
+                    return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32602, "message": "tool_name required"}}
+                if tname not in READ_ONLY_TOOLS + APPLICATOR_ONLY_TOOLS:
+                    return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32602, "message": f"Unknown tool {tname}"}}
+                res = set_tool_enabled(tname, True, cursor)
+                await send_notification(_push_tools_list_changed())
+                return {"jsonrpc": "2.0", "id": request["id"], "result": res}
+            except Exception as e:
+                return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603, "message": str(e)}}
+        elif tool_name == "admin_remove_tool":
+            try:
+                tname = args.get("tool_name")
+                if not tname:
+                    return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32602, "message": "tool_name required"}}
+                if tname not in READ_ONLY_TOOLS + APPLICATOR_ONLY_TOOLS:
+                    return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32602, "message": f"Unknown tool {tname}"}}
+                res = set_tool_enabled(tname, False, cursor)
+                await send_notification(_push_tools_list_changed())
+                return {"jsonrpc": "2.0", "id": request["id"], "result": res}
+            except Exception as e:
+                return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603, "message": str(e)}}
+        elif tool_name == "admin_rag_list":
+            try:
+                from mcp_server.rag.knowledge_base import list_documents
+                docs = list_documents()
+                cursor.execute("SELECT source, filename, chunk_count, created_at FROM RAGDocuments")
+                db_docs = [{"source": r[0], "filename": r[1], "chunks": r[2], "created_at": r[3]} for r in cursor.fetchall()]
+                return {"jsonrpc": "2.0", "id": request["id"], "result": {"kb_docs": docs, "db_docs": db_docs}}
+            except Exception as e:
+                return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603, "message": str(e)}}
+        elif tool_name == "admin_rag_upload":
+            try:
+                from mcp_server.rag.knowledge_base import index_document
+                import datetime as _dt, os as _os
+                filename = args.get("filename","upload.md")
+                content = args.get("content","")
+                safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in filename)
+                # persist file for reload
+                upload_dir = os.path.join(os.path.dirname(__file__), "rag", "data", "uploads")
+                os.makedirs(upload_dir, exist_ok=True)
+                fpath = os.path.join(upload_dir, safe)
+                with open(fpath, "w", encoding="utf-8") as f: f.write(content)
+                chunks = index_document(source_name=safe, text=content, prefix=safe)
+                now = _dt.datetime.utcnow().isoformat()
+                cursor.execute("INSERT OR REPLACE INTO RAGDocuments (source, filename, chunk_count, created_at) VALUES (?,?,?,?)", (safe, filename, chunks, now))
+                cursor.connection.commit()
+                return {"jsonrpc": "2.0", "id": request["id"], "result": {"source": safe, "filename": filename, "chunks": chunks}}
+            except Exception as e:
+                return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603, "message": str(e)}}
+        elif tool_name == "admin_rag_delete":
+            try:
+                from mcp_server.rag.knowledge_base import remove_document
+                import os as _os
+                source = args.get("source")
+                removed = remove_document(source)
+                cursor.execute("DELETE FROM RAGDocuments WHERE source=?", (source,))
+                cursor.connection.commit()
+                fpath = os.path.join(os.path.dirname(__file__), "rag", "data", "uploads", source)
+                if os.path.exists(fpath):
+                    try: os.remove(fpath)
+                    except: pass
+                return {"jsonrpc": "2.0", "id": request["id"], "result": {"source": source, "removed": removed, "db_deleted": cursor.rowcount}}
+            except Exception as e:
+                return {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603, "message": str(e)}}
         else:
             return {
                 "jsonrpc": "2.0",
@@ -644,7 +849,7 @@ async def handle_tools_call(
         }
 
 
-def handle_tools_list(session: Session) -> dict:
+def handle_tools_list(session: Session, cursor: sqlite3.Cursor | None = None) -> dict:
     """
     Returns ONLY the tools this session's current role is allowed to
     see. This is what makes the notification meaningful: a field_hand
@@ -652,12 +857,43 @@ def handle_tools_list(session: Session) -> dict:
     request_pesticide_application in the result at all, not just a
     version of it that's disabled.
     """
-    allowed = tools_for_role(session.role)
+    allowed = tools_for_role(session.role, cursor)
     all_tool_defs = _load_tool_definitions()  # see tools_writes.py / tools_reads.py
     return {
         "tools": [t for t in all_tool_defs if t["name"] in allowed]
     }
 
+
+ADMIN_LIST_TOOLS_SCHEMA = {
+    "name": "admin_list_tools",
+    "description": "Admin: list tool registry with enabled/roles.",
+    "inputSchema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+}
+ADMIN_ADD_TOOL_SCHEMA = {
+    "name": "admin_add_tool",
+    "description": "Admin: enable a tool by name.",
+    "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}}, "required": ["tool_name"], "additionalProperties": False},
+}
+ADMIN_REMOVE_TOOL_SCHEMA = {
+    "name": "admin_remove_tool",
+    "description": "Admin: disable a tool by name.",
+    "inputSchema": {"type": "object", "properties": {"tool_name": {"type": "string"}}, "required": ["tool_name"], "additionalProperties": False},
+}
+ADMIN_RAG_LIST_SCHEMA = {
+    "name": "admin_rag_list",
+    "description": "Admin: list RAG documents in vector store.",
+    "inputSchema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+}
+ADMIN_RAG_UPLOAD_SCHEMA = {
+    "name": "admin_rag_upload",
+    "description": "Admin: upload and index a RAG document (chunks by ##).",
+    "inputSchema": {"type": "object", "properties": {"filename": {"type": "string"}, "content": {"type": "string"}}, "required": ["filename", "content"], "additionalProperties": False},
+}
+ADMIN_RAG_DELETE_SCHEMA = {
+    "name": "admin_rag_delete",
+    "description": "Admin: delete a RAG document by source name.",
+    "inputSchema": {"type": "object", "properties": {"source": {"type": "string"}}, "required": ["source"], "additionalProperties": False},
+}
 
 def _load_tool_definitions() -> list[dict]:
     """Load all tool definitions (schemas) from tools_reads.py."""
@@ -676,6 +912,12 @@ def _load_tool_definitions() -> list[dict]:
         QUERY_SEMANTIC_MEMORY_SCHEMA,
         STORE_SEMANTIC_MEMORY_SCHEMA,
         RUN_CONSOLIDATION_SCHEMA,
+        ADMIN_LIST_TOOLS_SCHEMA,
+        ADMIN_ADD_TOOL_SCHEMA,
+        ADMIN_REMOVE_TOOL_SCHEMA,
+        ADMIN_RAG_LIST_SCHEMA,
+        ADMIN_RAG_UPLOAD_SCHEMA,
+        ADMIN_RAG_DELETE_SCHEMA,
     ]
     return tools
 
@@ -1023,7 +1265,7 @@ async def main():
                 response = {"jsonrpc": "2.0", "id": request["id"],
                             "error": {"code": -32002, "message": "Server not initialized"}}
             else:
-                response = {"jsonrpc": "2.0", "id": request["id"], "result": handle_tools_list(session)}
+                response = {"jsonrpc": "2.0", "id": request["id"], "result": handle_tools_list(session, cursor)}
         elif method == "tools/call":
             # Check if session is initialized
             if not session.initialized:

@@ -20,3 +20,6 @@ __pycache__/
 
 # Logs
 *.log
+
+# Archives - do not commit large zips
+*.zip

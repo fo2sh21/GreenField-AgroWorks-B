@@ -15,8 +15,14 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
 sys.path.insert(0, PROJECT_ROOT)
 
-from prompts import SYSTEM_PROMPT
-from mcp_client import MCPClient
+try:
+    from prompts import SYSTEM_PROMPT
+except ModuleNotFoundError:
+    from agent.prompts import SYSTEM_PROMPT
+try:
+    from mcp_client import MCPClient
+except ModuleNotFoundError:
+    from agent.mcp_client import MCPClient
 from config import get_llm_client
 from memory.scratchpad import Scratchpad
 from memory.short_term_buffer import ShortTermBuffer

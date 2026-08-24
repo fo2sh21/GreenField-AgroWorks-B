@@ -21,6 +21,37 @@ class VectorStore:
             metadatas=[metadata]
         )
 
+    def delete(self, doc_id: str) -> None:
+        try:
+            self.collection.delete(ids=[doc_id])
+        except Exception:
+            pass
+
+    def delete_by_source(self, source: str) -> int:
+        try:
+            res = self.collection.get(where={"source": source})
+            ids = res.get("ids", [])
+            if ids:
+                self.collection.delete(ids=ids)
+                return len(ids)
+        except Exception:
+            pass
+        return 0
+
+    def list_documents(self) -> list[dict]:
+        try:
+            res = self.collection.get()
+            metas = res.get("metadatas", [])
+            seen: dict[str, dict] = {}
+            for m in metas:
+                src = (m or {}).get("source", "unknown")
+                if src not in seen:
+                    seen[src] = {"source": src, "chunks": 0}
+                seen[src]["chunks"] += 1
+            return list(seen.values())
+        except Exception:
+            return []
+
     def query(
             self,
             query_text: str,

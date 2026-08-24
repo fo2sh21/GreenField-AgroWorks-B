@@ -13,3 +13,7 @@ networkx
 
 # Added for the state graph (state_graph/ folder -- LangGraph HITL flow)
 langgraph
+langgraph-checkpoint-sqlite
+streamlit
+pandas
+PyPDF2

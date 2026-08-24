@@ -1554,3 +1554,103 @@ rate limits (429) are handled with exponential backoff inside the nodes, so
 slow runs are normal. Each case needs its own event loop (the MCP client's
 pipes/futures are loop-bound), which is why the suite uses one
 `asyncio.run()` per case instead of pytest-asyncio.
+
+---
+
+## Streamlit Platform — AI Agent Control Panel
+
+**One command to run the entire system:**
+
+```powershell
+# from repo root, inside .venv
+py -m pip install -r requirements.txt
+streamlit run streamlit_app.py --server.port 8501
+# open http://localhost:8501
+```
+
+This turns the standalone labs (MCP 8 concerns, Hybrid RAG, Planning DAG + PS/ToT/LATS, 3 LangGraph HITL graphs) into a **single production Streamlit platform** — not a mockup. Every button hits the **real** MCP server, real `greenfield.db`/`db/checkpoints.db`, real BM25+Chroma retriever, and real LangGraph checkpoints.
+
+### Architecture
+```
+                    STREAMLIT PLATFORM (streamlit_app.py)
+                           │  st.sidebar / st.tabs / st.chat_input / st.file_uploader
+             ┌─────────────┴─────────────┐
+             │                           │
+          USER SIDE                  ADMIN SIDE
+             │                           │
+       Agent Selector              Agents & Tools (ToolRegistry)
+       Chat Interface               RAG Documents
+       Real Agents                  HITL Tasks (full session)
+             │                     Failure Tickets
+             └─────────────┬─────────────┘
+                           │
+                    Service Layer (services/)
+                           │
+              ┌────────────┼────────────┐
+              │            │            │
+           Agents       MCP Server      RAG
+         (5 agents)   (14 tools)   (BM25+Chroma Hybrid)
+              │            │            │
+              └────────────┼────────────┘
+                           │
+                     Database (SQLite)
+              greenfield.db + db/checkpoints.db
+```
+**Service layer keeps UI honest:** `services/db.py` (GREENFIELD_DB_PATH), `services/mcp_service.py` (@st.cache_resource MCPClientPool), `services/agent_service.py` (AgroWorksAgent + Planning + run_graph), `services/rag_service.py` (admin_rag_upload/delete via MCP), `services/hitl_service.py` (payload + checkpoint + resume), `services/ticket_service.py`. Streamlit owns presentation; DB is source of truth (no important state in `st.session_state`).
+
+### User Chat — Agent Selector
+`streamlit_app.py` sidebar `Select Agent`:
+
+| Agent | File | What it does | Real tools |
+|-------|------|--------------|------------|
+| **Memory/RAG Agent** | `agent/agent.py:29` AgroWorksAgent | Scratchpad + ShortTermBuffer + Episodic/Semantic + Hybrid RAG + Self-RAG validation | `search_knowledge_base`, `fetch_episodic_memory` |
+| **Planning Agent** | `planning/decomposition_first.py:134` | Decomposition-first DAG (Plan.validate_dag via networkx) + TASK_TOOL_ROUTER → real MCP per node + PS/ToT/LATS routing `planning/routing.py` | `check_field_status`, `get_inventory`, `search_knowledge_base`, `request_pesticide_application` |
+| **Graph 1: Agricultural Problem Reporter** | `state_graph/graph1/` RAG+ReAct | `assess → retrieve → investigate (ReAct 5 iter) → recommend → HITL → execute → store → report` | `check_field_status`, `get_inventory`, `update_inventory` (defensive) |
+| **Graph 2: Audit & Compliance Supervisor** | `state_graph/graph2/` Supervisor+RAG | `intake → supervisor (6 sub-tasks) → field_inspector + compliance_worker → aggregate → quality_check → HITL → reports → store` | `search_knowledge_base`, `query_semantic_memory`, `generate_compliance_report` |
+| **Graph 3: Emergency Response** | `state_graph/graph3/` RAG+Decompose | `triage → per-field recommendations → human per field → execute → reports` | `check_affected_fields`, `retrieve_emergency_procedures` |
+
+All graphs compiled with `AsyncSqliteSaver` `state_graph/checkpointer.py:56` `db/checkpoints.db` and `interrupt_before=["human_approval"/"human_review"]`. Trace `Annotated[list, operator.add]` + `loop_count ≤3`.
+
+**No code in chat:** Planning shows `Plan: Prepare field f1` + bullet steps + `Summary Application 8 Pending` (raw `[real MCP call: ...]` hidden in `Debug` removed); Graph 1 shows `Assessment: Medium — f1 (corn)` + `Recommendation: chem2 ×2` + rationale (no `{"farmer_problem":...}` JSON); Graph 2 shows `Audit: needs_review — 3 fields`; Graph 3 shows `Level 3 — 2 field recs`. Fallback rationales are sanitized (`Standard monitoring protocol...`) — no `fallback due to {"code":1300}` leaking.
+
+### Admin Dashboard — 4 Tabs
+
+#### 1. Agents & Tools (real MCP)
+`mcp_server/server.py:278` `READ_ONLY_TOOLS`/`APPLICATOR_ONLY_TOOLS` → migrated to `ToolRegistry` `db/schema.sql:172` (`tool_name, enabled, roles, updated_at`). `handle_tools_list:755` filters by `ToolRegistry`; `handle_tools_call:365` blocks disabled tools. Admin `Add/Remove` calls `admin_add/remove_tool:810` → `INSERT OR REPLACE ToolRegistry` + `notifications/tools/list_changed:344` → `MCPClient:121` auto `refresh_tools()`. Persistence survives restart; also shows `Live tools/list per role` (field_hand vs certified_applicator).
+
+#### 2. RAG Documents
+`mcp_server/rag/keyword_search.py:28` extended `delete/delete_by_source/list_documents` + `vector_store/store.py:17` matching; `knowledge_base.py:51` `index_document/remove_document`. MCP `admin_rag_upload/delete/list:915` upserts both stores + `RAGDocuments:172` + file `mcp_server/rag/data/uploads/` and re-indexes on server restart `server.py:166`. **Upload:** `st.file_uploader` (.md/.txt/.pdf via PyPDF2) → `##`-chunk → both stores → retriever live. **Delete:** `delete_by_source` → purged from Hybrid search. Verified: upload `Test Section` → `search_knowledge_base` finds it; delete → gone. Test UI `Test retrieval` shows `section + text` only (no `st.json`).
+
+#### 3. HITL Tasks — Complete Session (Critical)
+When graph pauses (`graph.get_state:143` `next == ("human_approval",)`), `services/agent_service.py:118` creates `HITLTasks:144` row with **full payload** (`user_request`, `audit_summary`/`field_recommendations`, `trace`, `full_state`) + pre-saves `store_episodic_memory`/`store_semantic_memory` for crash recovery, plus `Conversations:162` and checkpoint.
+
+Admin `HITL Tasks` tab **shows only Problem + Recommendation (no code)** `streamlit_app.py:363`:
+- **Problem:** `user_request` / `farmer_problem` / `audit_request`
+- **Recommendation:** Graph1 `chem × qty + rationale` / Graph2 `per_field verdict` / Graph3 `per-field action`
+
+`Approve` → `hitl_service.sync_resume:98` `graph.aupdate_state({human_decision})` + `ainvoke(None)` with `_resume_provider` → real `execute_treatment` (`request_pesticide_application` + `update_inventory`) → `store_outcome` → `generate_report` → `complete_task` → task **vanishes** from `pending` filter; `User Chat` banner `streamlit_app.py:46` flips to `✅ Agent graph1 run ... completed after approve`. `Reject` → `replan` loop (≤3) → new recommendation. `Completed` shows `decision — note`.
+
+#### 4. Failed Runs / Tickets
+Graph `except` creates `Tickets:127` via `ticket_service.create_ticket`. Admin shows `Show: open/all/resolved` (default `open` so resolved vanishes), sanitized description (old `SqliteSaver does not support async` → friendly `temporary checkpoint issue fixed`), and `Mark as resolved / Retry (approve & resume) / Reopen` — retry calls `hitl_service.sync_resume` on same `run_id`.
+
+### Database — Source of Truth
+`greenfield.db` (`HITLTasks`, `Tickets`, `Conversations`, `ToolRegistry`, `RAGDocuments`, `EpisodicMemory`, `ConsolidatedFacts`) + `db/checkpoints.db` (`AsyncSqliteSaver`). `services/db.py` `ensure_migrations()` idempotent. No important state in `st.session_state` (only `worker_id`, `last_graph_run`, view).
+
+### MCP Fixes for Platform
+- **Dynamic registry:** `ToolRegistry` + `_ensure_tool_registry:295` seeded, `tools_for_role:370` registry-aware, `admin_*` tools.
+- **RAG admin:** `admin_rag_*` + re-index uploads on restart.
+- **Checkpoint:** `get_checkpointer()` async path used by `agent_service.run_graph`/`hitl_service.resume_graph`; sync fallback removed for `ainvoke` (fixes `SqliteSaver does not support async` Ticket 1).
+
+### How to Verify (8 Scenarios)
+1. `Memory/RAG` → REI query → Hybrid finds `Re-Entry Intervals` section.
+2. `Planning` → `Prepare field f1` → 5-task DAG with real `field f1 Corn` + `chem2 5L`.
+3. `Upload .md` → retrieval finds `Test Section`.
+4. `Delete` → not found.
+5. `Disable tool` → `tools/list` shrinks, call blocked -32601.
+6. `Enable tool` → restored.
+7. `Graph1 Weeds f1` → HITL Task 5 → Approve → `Approved — agent completed` + inventory deducted.
+8. `Crash: Ctrl+C` during HITL → restart → pending still listed → Approve resumes.
+
+### Screenshots
+The `GreenField-AgroWorks-Presentation.pptx` (34 slides) incorporates the provided Streamlit screenshots at the relevant sections: Agent Selector, Planning steps, Pesticide Summary, User Chat waiting, Human Decision, and Admin Agents & Tools table — all shown without code blocks.
+

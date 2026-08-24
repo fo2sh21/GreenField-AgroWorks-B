@@ -23,6 +23,7 @@ def _tokenize(text: str) -> list[str]:
 class _Record:
     payload: Any
     metadata: dict
+    doc_id: Optional[str] = None
 
 
 class KeywordStore:
@@ -32,8 +33,40 @@ class KeywordStore:
         self._dirty = True
 
     def upsert(self, payload: Any, metadata: dict, doc_id: Optional[str] = None) -> None:
-        self._records.append(_Record(payload=payload, metadata=metadata))
+        if doc_id is not None:
+            # replace if exists
+            for idx, r in enumerate(self._records):
+                if r.doc_id == doc_id:
+                    self._records[idx] = _Record(payload=payload, metadata=metadata, doc_id=doc_id)
+                    self._dirty = True
+                    return
+        self._records.append(_Record(payload=payload, metadata=metadata, doc_id=doc_id))
         self._dirty = True
+
+    def delete(self, doc_id: str) -> int:
+        before = len(self._records)
+        self._records = [r for r in self._records if r.doc_id != doc_id]
+        removed = before - len(self._records)
+        if removed:
+            self._dirty = True
+        return removed
+
+    def delete_by_source(self, source: str) -> int:
+        before = len(self._records)
+        self._records = [r for r in self._records if r.metadata.get("source") != source]
+        removed = before - len(self._records)
+        if removed:
+            self._dirty = True
+        return removed
+
+    def list_documents(self) -> list[dict]:
+        seen: dict[str, dict] = {}
+        for r in self._records:
+            src = r.metadata.get("source", "unknown")
+            if src not in seen:
+                seen[src] = {"source": src, "section": r.metadata.get("section", src), "chunks": 0}
+            seen[src]["chunks"] += 1
+        return list(seen.values())
 
     def _ensure_index(self) -> None:
         if not self._dirty:

@@ -169,3 +169,18 @@ CREATE TABLE IF NOT EXISTS Conversations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_conv_run ON Conversations(run_id);
+
+CREATE TABLE IF NOT EXISTS ToolRegistry (
+    tool_name TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    roles TEXT NOT NULL DEFAULT '["field_hand","certified_applicator"]',
+    description TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS RAGDocuments (
+    doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL UNIQUE,
+    filename TEXT NOT NULL,
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);

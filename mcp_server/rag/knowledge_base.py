@@ -76,4 +76,39 @@ def index_knowledge_base(path: str = _KB_PATH) -> int:
     return len(sections)
 
 
+def index_document(source_name: str, text: str, prefix: str | None = None) -> int:
+    sections = _chunk_markdown_by_section(text)
+    # if no ## headers, treat whole doc as one chunk
+    if not sections:
+        sections = [{"title": source_name, "text": text}]
+    for idx, section in enumerate(sections):
+        title_lower = section["title"].lower()
+        category = "general"
+        if "re-entry" in title_lower or "rei" in title_lower:
+            category = "field_safety"
+        elif "spill" in title_lower or "emergency" in title_lower:
+            category = "emergency"
+        meta = {
+            "source": source_name,
+            "section": section["title"],
+            "category": category,
+            "role_required": "any",
+        }
+        did = f"{prefix or source_name}_{idx}"
+        keyword_store.upsert(payload=section["text"], metadata=meta, doc_id=did)
+        vector_store.upsert(payload=section["text"], metadata=meta, doc_id=did)
+    return len(sections)
+
+
+def remove_document(source_name: str) -> int:
+    k = keyword_store.delete_by_source(source_name)
+    v = vector_store.delete_by_source(source_name)
+    return max(k, v)
+
+
+def list_documents() -> list[dict]:
+    # merge from both stores; keyword is source of truth
+    return keyword_store.list_documents()
+
+
 _CHUNK_COUNT = index_knowledge_base()
