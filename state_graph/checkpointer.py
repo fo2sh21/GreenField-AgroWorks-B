@@ -18,7 +18,6 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 try:
-    from langgraph.checkpoint.sqlite import SqliteSaver  # type: ignore
     from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver  # type: ignore
 
     _HAS_SQLITE = True
