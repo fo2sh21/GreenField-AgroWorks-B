@@ -43,6 +43,7 @@ class Graph2State(TypedDict, total=False):
 
     # ── Loop ──
     loop_count: int
+    max_loops: int
     rejection_feedback: Annotated[list[str], operator.add]
 
     # ── Audit ──
@@ -65,6 +66,7 @@ def initial_state2(audit_request: str) -> dict:
         "episodic_stored": False,
         "semantic_stored": False,
         "loop_count": 0,
+        "max_loops": 3,
         "rejection_feedback": [],
         "trace": [],
     }

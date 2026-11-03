@@ -1,8 +1,11 @@
 import os, sys, json, asyncio, sqlite3, datetime
+from concurrent.futures import ThreadPoolExecutor
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path: sys.path.insert(0, PROJECT_ROOT)
 
 import streamlit as st
+if sys.platform == 'win32':
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 from services.db import ensure_migrations, get_conn
 from services.rag_service import list_docs, upload_document, delete_document, search
 from services.hitl_service import list_tasks, get_task, complete_task, get_checkpoint_state, sync_resume
@@ -10,12 +13,155 @@ from services.ticket_service import list_tickets, get_ticket, update_ticket_stat
 
 ensure_migrations()
 
+
+def _resume_message(graph_id: str, result) -> str:
+    if not isinstance(result, dict):
+        return f"{graph_id} resumed."
+    if graph_id == "graph1":
+        rec = result.get("recommendation") or {}
+        if isinstance(rec, dict) and rec.get("chemical_id"):
+            return f"Graph 1 resumed — apply {rec.get('chemical_id')} × {rec.get('quantity_to_use', '')} to {rec.get('field_id', '')}."
+        return "Graph 1 resumed after admin approval."
+    if graph_id == "graph2":
+        audit = result.get("audit_summary") or {}
+        if isinstance(audit, dict) and audit.get("overall_status"):
+            return f"Graph 2 resumed — audit status: {audit.get('overall_status')}."
+        return "Graph 2 resumed after admin approval."
+    if graph_id == "graph3":
+        sev = result.get("severity_level", "")
+        recs = result.get("field_recommendations") or {}
+        if isinstance(recs, dict) and recs:
+            return f"Graph 3 resumed — Level {sev} emergency with {len(recs)} field recommendations completed."
+        return f"Graph 3 resumed — Level {sev} emergency completed."
+    return f"{graph_id} resumed."
+
+
+_BACKGROUND_EXECUTOR = ThreadPoolExecutor(max_workers=4)
+_BACKGROUND_JOBS = {}
+
+
+def _start_background_job(fn):
+    job_id = datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
+    future = _BACKGROUND_EXECUTOR.submit(fn)
+    _BACKGROUND_JOBS[job_id] = future
+    return job_id
+
+
+def _pending_chat_jobs():
+    if "pending_chat_jobs" not in st.session_state:
+        st.session_state.pending_chat_jobs = []
+    return st.session_state.pending_chat_jobs
+
+
+def _queue_chat_job(kind: str, runner, pending_text: str):
+    job_id = _start_background_job(runner)
+    _pending_chat_jobs().append({"job_id": job_id, "kind": kind, "pending_text": pending_text})
+    st.session_state.chat_hist.append(("assistant", pending_text))
+    return job_id
+
+
+def _format_planning_result(result: dict) -> str:
+    plan = result.get("plan", {}) if isinstance(result, dict) else {}
+    outputs = result.get("outputs", {}) if isinstance(result, dict) else {}
+    lines = []
+    if isinstance(plan, dict) and plan.get("goal"):
+        lines.append(f"**Plan:** {plan.get('goal')}")
+    if isinstance(plan, dict) and plan.get("tasks"):
+        lines.append("**Steps:**")
+        for t in plan["tasks"]:
+            deps = f" (depends on {', '.join(t['depends_on'])})" if t.get("depends_on") else ""
+            lines.append(f"- {t.get('id')}: {t.get('instruction')}{deps}")
+    if isinstance(outputs, dict) and outputs.get("t5"):
+        lines.append(f"**Result:** {outputs['t5']}")
+    return "\n".join(lines) if lines else "Planning completed."
+
+
+def _format_graph_result(graph_id: str, result: dict) -> str:
+    if not isinstance(result, dict):
+        return f"{graph_id} completed."
+    run_id = result.get("_thread_id")
+    pending_task = None
+    if run_id:
+        try:
+            for task in list_tasks("pending"):
+                if task.get("run_id") == run_id and task.get("graph_id") == graph_id:
+                    pending_task = task
+                    break
+        except Exception:
+            pending_task = None
+    if graph_id == "graph1":
+        sev = str(result.get("severity", ""))
+        ent = result.get("entities", {}) or {}
+        rec = result.get("recommendation", {}) or {}
+        inv = result.get("investigation", {}) or {}
+        lines = [f"**Assessment:** {sev.title()} severity — {ent.get('field_id', 'f1')}"]
+        if isinstance(rec, dict) and rec.get("chemical_id"):
+            lines.append(f"**Recommendation:** {rec.get('chemical_id')} × {rec.get('quantity_to_use')} to {rec.get('field_id')}")
+        if inv.get("summary"):
+            lines.append(f"**Findings:** {inv.get('summary')}")
+        if pending_task:
+            lines.append(f"⏸️ Waiting for admin approval — Task {pending_task.get('task_id')}")
+        return "\n".join(lines)
+    if graph_id == "graph2":
+        summary = result.get("audit_summary", {}) or {}
+        lines = [f"**Audit:** {summary.get('overall_status', 'needs_review')}"]
+        for fid, verdict in (summary.get("per_field", {}) or {}).items():
+            lines.append(f"- {fid}: {verdict.get('verdict')}")
+        if pending_task:
+            lines.append(f"⏸️ Waiting for admin approval — Task {pending_task.get('task_id')}")
+        return "\n".join(lines)
+    if graph_id == "graph3":
+        sev = result.get("severity_level", "")
+        recs = result.get("field_recommendations", {}) or {}
+        lines = [f"**Emergency triage:** Level {sev}"]
+        for fid, rec in recs.items():
+            lines.append(f"- Field f{fid}: {rec.get('action_type')} ({rec.get('urgency')})")
+        if pending_task:
+            lines.append(f"⏸️ Waiting for admin approval — Task {pending_task.get('task_id')}")
+        return "\n".join(lines)
+    return f"{graph_id} completed."
+
+
+def _poll_pending_chat_jobs():
+    pending = list(_pending_chat_jobs())
+    if not pending:
+        return
+    remaining = []
+    for job in pending:
+        job_id = job.get("job_id")
+        future = _BACKGROUND_JOBS.get(job_id)
+        if future is None:
+            continue
+        if not future.done():
+            remaining.append(job)
+            continue
+        try:
+            result = future.result()
+            kind = job.get("kind")
+            if kind == "rag":
+                message = result if isinstance(result, str) else json.dumps(result, default=str)
+            elif kind == "planning":
+                message = _format_planning_result(result)
+            else:
+                message = _format_graph_result(kind, result)
+            st.session_state.chat_hist.append(("assistant", message))
+        except Exception as e:
+            st.session_state.chat_hist.append(("assistant", f"{job.get('kind', 'agent')} failed: {e}"))
+        finally:
+            _BACKGROUND_JOBS.pop(job_id, None)
+    st.session_state.pending_chat_jobs = remaining
+    if remaining:
+        st.sidebar.info(f"{len(remaining)} chat request(s) still running in the background.")
+
 st.set_page_config(page_title="GreenField AgroWorks - AI Agent Platform", layout="wide")
+if "chat_hist" not in st.session_state:
+    st.session_state.chat_hist = []
 
 # Sidebar navigation
 st.sidebar.title("🌱 GreenField AgroWorks")
 mode = st.sidebar.radio("Navigation", ["User Chat", "Admin Dashboard"])
 st.sidebar.divider()
+_poll_pending_chat_jobs()
 
 # Worker auth
 st.sidebar.subheader("Worker Session")
@@ -55,7 +201,6 @@ if mode == "User Chat":
     st.divider()
 
     # Chat history per agent
-    if "chat_hist" not in st.session_state: st.session_state.chat_hist = []
     # Show completion banner if last waiting run was approved
     if "last_graph_run" in st.session_state:
         try:
@@ -83,133 +228,27 @@ if mode == "User Chat":
     prompt = st.chat_input("Type your message...")
     if prompt:
         st.session_state.chat_hist.append(("user", prompt))
-        with st.chat_message("user"): st.markdown(prompt)
+        with st.chat_message("user"):
+            st.markdown(prompt)
+        pending_text = f"⏳ {agent_choice} is running in the background. You can switch tabs safely."
         with st.chat_message("assistant"):
-            with st.spinner("Agent executing with real tools..."):
-                try:
-                    if agent_choice == "Memory/RAG Agent":
-                        from services.agent_service import sync_chat
-                        sess = st.session_state.get("session_id", "streamlit-user")
-                        resp = sync_chat(sess, prompt)
-                        st.markdown(resp)
-                        st.session_state.chat_hist.append(("assistant", resp))
-                    elif agent_choice.startswith("Planning"):
-                        from services.agent_service import sync_planning
-                        res = sync_planning(prompt, field_id="f1")
-                        # Clean human-friendly display — hide raw [real MCP call: ...] code
-                        plan = res.get("plan", {})
-                        outputs = res.get("outputs", {})
-                        st.success(f"**Plan:** {plan.get('goal','')}")
-                        if plan.get("tasks"):
-                            st.markdown("**Steps:**")
-                            for t in plan["tasks"]:
-                                deps = f" → depends on {', '.join(t['depends_on'])}" if t["depends_on"] else ""
-                                st.markdown(f"- **{t['id']}**: {t['instruction']}{deps}")
-                        # Show outputs without code fences: parse real MCP results
-                        if outputs:
-                            st.divider()
-                            for tid, raw in outputs.items():
-                                # hide [real MCP call: ...] prefix for user, keep for Admin debug
-                                display = raw
-                                if "->" in raw:
-                                    try:
-                                        display = raw.split("->",1)[1].strip()
-                                        # try pretty json
-                                        import ast
-                                        # display is json-like, try to parse
-                                        if display.startswith("{") or display.startswith("["):
-                                            import json as _j
-                                            try:
-                                                obj = _j.loads(display.replace("'",'"'))
-                                                display = _j.dumps(obj, indent=2)
-                                            except: pass
-                                    except: pass
-                                # t5 is already human summary
-                                if tid == "t5":
-                                    st.markdown(display)
-                                else:
-                                    with st.expander(f"{tid} result", expanded=(tid=="t5")):
-                                        # strip validation noise for t3
-                                        if "'validation'" in display:
-                                            try:
-                                                # cut validation trace
-                                                display = display.split("'validation'")[0].rstrip(" ,}")
-                                            except: pass
-                                        st.markdown(f"```json\n{display[:3000]}\n```" if display.strip().startswith("{") else display[:1500])
-                            # final summary
-                            if "t5" in outputs:
-                                st.info(outputs["t5"])
-                        # store clean summary in history, not raw code
-                        clean = outputs.get("t5","Plan executed") if outputs else "Plan ready"
-                        st.session_state.chat_hist.append(("assistant", clean[:2000]))
-                    elif agent_choice.startswith("Graph 1"):
-                        from services.agent_service import sync_run_graph
-                        res = sync_run_graph("graph1", prompt)
-                        # Human-friendly — no raw JSON
-                        sev = res.get("severity","")
-                        ent = res.get("entities",{})
-                        rec = res.get("recommendation",{})
-                        inv = res.get("investigation",{})
-                        st.success(f"**Assessment:** {sev.title()} severity — field **{ent.get('field_id','f1')}** ({ent.get('crop','')} )")
-                        if rec:
-                            st.markdown(f"**Recommendation:** Apply **{rec.get('chemical_id')}** × {rec.get('quantity_to_use')} liters to {rec.get('field_id')}")
-                            st.info(rec.get("rationale") or rec.get("recommendation",""))
-                        if inv.get("summary"):
-                            st.markdown(f"**Findings:** {inv['summary']}")
-                        with st.expander("Field details"):
-                            st.write(f"Field: {inv.get('field_status',{})}")
-                            st.write(f"Inventory checked: {len(inv.get('inventory',[]))} chemicals")
-                        with st.expander("Safety guidance (RAG)"):
-                            for snippet in res.get("rag_knowledge",[])[:2]:
-                                st.markdown(f"> {snippet[:600]}...")
-                        st.caption(f"Trace: {' → '.join(res.get('trace',[]))}")
-                        st.session_state["last_graph_run"] = res.get("_thread_id")
-                        tasks = list_tasks("pending")
-                        mine = [t for t in tasks if t["run_id"]==res.get("_thread_id")]
-                        if mine:
-                            st.warning(f"⏸️ Human approval required — Task **{mine[0]['task_id']}** created. Go to **Admin → HITL Tasks** to review (problem + recommendation) and Approve/Reject. The agent is waiting.")
-                            st.session_state.chat_hist.append(("assistant", f"Recommendation for {ent.get('field_id')}: {rec.get('chemical_id')} ×{rec.get('quantity_to_use')} — {rec.get('rationale','')[:400]} [Waiting for admin approval Task {mine[0]['task_id']}]"))
-                        else:
-                            # no HITL — already completed (maybe low severity or auto-approved)
-                            st.success("Agent completed its work — no approval needed.")
-                            st.session_state.chat_hist.append(("assistant", f"Completed: {rec.get('chemical_id')} — {rec.get('rationale','')[:500]}"))
-                    elif agent_choice.startswith("Graph 2"):
-                        from services.agent_service import sync_run_graph
-                        res = sync_run_graph("graph2", prompt)
-                        st.session_state["last_graph_run"] = res.get("_thread_id")
-                        summary = res.get("audit_summary",{})
-                        st.success(f"**Audit:** {summary.get('overall_status','needs_review')} — {len(summary.get('per_field',{}))} fields")
-                        for fid, verdict in summary.get("per_field",{}).items():
-                            st.markdown(f"- **{fid}**: {verdict.get('verdict')} — {verdict.get('evidence',[''])[:1]}")
-                        if res.get("field_reports"):
-                            st.markdown(f"**Compliance reports:** {len(res['field_reports'])} generated")
-                        st.caption(f"Trace: {' → '.join(res.get('trace',[])[:6])}")
-                        tasks = list_tasks("pending")
-                        mine = [t for t in tasks if t["run_id"]==res.get("_thread_id")]
-                        if mine:
-                            st.warning(f"⏸️ Human approval required — Task **{mine[0]['task_id']}** for audit — agent waiting")
-                        else:
-                            st.success("Agent completed its work — no approval needed.")
-                        st.session_state.chat_hist.append(("assistant", f"Audit {summary.get('overall_status')} — {len(summary.get('per_field',{}))} fields reviewed"))
-                    elif agent_choice.startswith("Graph 3"):
-                        from services.agent_service import sync_run_graph
-                        res = sync_run_graph("graph3", prompt)
-                        st.session_state["last_graph_run"] = res.get("_thread_id")
-                        sev = res.get("severity_level","")
-                        recs = res.get("field_recommendations",{})
-                        st.success(f"**Emergency triage:** Level {sev} — {res.get('incident_type','')}")
-                        for fid, r in recs.items():
-                            st.markdown(f"- **Field f{fid}**: {r.get('action_type')} ({r.get('urgency')}) — {r.get('rationale','')[:300]}")
-                        st.caption(f"Trace: {' → '.join(res.get('trace',[])[:6])}")
-                        tasks = list_tasks("pending")
-                        mine = [t for t in tasks if t["run_id"]==res.get("_thread_id")]
-                        if mine:
-                            st.warning(f"⏸️ Human approval required — Task **{mine[0]['task_id']}** — agent waiting for {len(recs)} field decisions")
-                        else:
-                            st.success("Agent completed its work.")
-                        st.session_state.chat_hist.append(("assistant", f"Emergency Level {sev} — {len(recs)} field recommendations"))
-                except Exception as e:
-                    st.error("The agent encountered an issue. Please try a simpler request or check the Admin Dashboard for details.")
+            st.info(pending_text)
+        if agent_choice == "Memory/RAG Agent":
+            from services.agent_service import sync_chat
+            sess = st.session_state.get("session_id", "streamlit-user")
+            _queue_chat_job("rag", lambda sess=sess, prompt=prompt: sync_chat(sess, prompt), pending_text)
+        elif agent_choice.startswith("Planning"):
+            from services.agent_service import sync_planning
+            _queue_chat_job("planning", lambda prompt=prompt: sync_planning(prompt, field_id="f1"), pending_text)
+        elif agent_choice.startswith("Graph 1"):
+            from services.agent_service import sync_run_graph
+            _queue_chat_job("graph1", lambda prompt=prompt: sync_run_graph("graph1", prompt), pending_text)
+        elif agent_choice.startswith("Graph 2"):
+            from services.agent_service import sync_run_graph
+            _queue_chat_job("graph2", lambda prompt=prompt: sync_run_graph("graph2", prompt), pending_text)
+        elif agent_choice.startswith("Graph 3"):
+            from services.agent_service import sync_run_graph
+            _queue_chat_job("graph3", lambda prompt=prompt: sync_run_graph("graph3", prompt), pending_text)
 
 
 
@@ -411,6 +450,10 @@ else:
                 elif field_recs and isinstance(field_recs, dict):
                     for fid, r in field_recs.items():
                         st.markdown(f"- **Field f{fid}**: {r.get('action_type','')} ({r.get('urgency','')}) — {r.get('rationale','')[:300]}")
+                        # Show approval status if available
+                        if payload.get("field_approvals", {}).get(fid) is not None:
+                            status = "✅ Approved" if payload["field_approvals"][fid] else "❌ Rejected"
+                            st.markdown(f"  - Approval Status: {status}")
                 else:
                     # fallback: try to find any recommendation text in payload
                     txt = payload.get("result",{}).get("recommendation") or payload.get("full_state",{}).get("recommendation") or "(no recommendation generated)"
@@ -419,41 +462,66 @@ else:
                 if t["status"] == "pending":
                     st.divider()
                     st.subheader("Human Decision")
-                    decision = st.radio("Decision", ["approve","reject"], horizontal=True)
-                    note = st.text_area("Comment (optional)", placeholder="Reason for decision...")
-                    if st.button("Submit Decision", type="primary"):
-                        try:
-                            with st.spinner("Approving and resuming agent..."):
-                                res = sync_resume(t["graph_id"], t["run_id"], decision, note)
-                                # Only mark completed AFTER successful resume so task vanishes correctly
-                                complete_task(tid, decision, note)
-                                # Also log final outcome to Conversations so User Chat sees completion
-                                try:
-                                    from services.db import get_conn
-                                    import datetime, json
-                                    conn = get_conn(); cur = conn.cursor()
-                                    summary = "Approved" if decision=="approve" else "Rejected"
-                                    # build human summary without code
-                                    rec = res.get("recommendation",{}) if isinstance(res, dict) else {}
-                                    msg = f"{summary}: {rec.get('chemical_id','')} {rec.get('rationale','')[:400]}" if isinstance(rec, dict) and rec else f"{summary} — execution finished for {t['run_id']}"
-                                    cur.execute("INSERT INTO Conversations (run_id, graph_id, role, content, created_at) VALUES (?,?,?,?,?)", (t["run_id"], t["graph_id"], "assistant", msg, datetime.datetime.utcnow().isoformat()))
-                                    conn.commit(); conn.close()
+                    
+                    # Handle field-level approvals for Graph 3
+                    payload = t.get("payload_decoded", {})
+                    field_recs = payload.get("result", {}).get("field_recommendations") or payload.get("full_state", {}).get("field_recommendations") or payload.get("ctx", {}).get("field_recommendations")
+                    
+                    if field_recs and isinstance(field_recs, dict) and t["graph_id"] == "graph3":
+                        # Field-level approval UI for Graph 3
+                        decisions = {}
+                        for fid in field_recs.keys():
+                            st.markdown(f"### Field f{fid} Decision")
+                            col1, col2 = st.columns(2)
+                            with col1:
+                                decisions[fid] = st.radio(
+                                    f"Decision for Field f{fid}", 
+                                    ["approve", "reject"], 
+                                    key=f"decision_{fid}_{t['task_id']}",
+                                    horizontal=True
+                                )
+                            with col2:
+                                decisions[f"note_{fid}"] = st.text_input(
+                                    f"Note for Field f{fid} (if rejecting)", 
+                                    key=f"note_{fid}_{t['task_id']}"
+                                )
+                        
+                        def submit_field_decisions():
+                            try:
+                                with st.spinner("Processing field decisions and resuming agent..."):
+                                    res = sync_resume(t["graph_id"], t["run_id"], "field_decisions", json.dumps(decisions))
+                                    complete_task(t["task_id"], "field_decisions", json.dumps(decisions), decisions)
+                                    st.session_state.last_graph_run = t["run_id"]
+                                    st.session_state.chat_hist.append(("assistant", _resume_message(t["graph_id"], res)))
+                                    st.session_state.field_decisions_submitted = True
+                                    st.success("Field decisions recorded — agent resumed.")
+                            except Exception as e:
+                                st.error(f"Could not resume: {e}")
+                                try: complete_task(t["task_id"], "field_decisions", json.dumps(decisions), decisions)
                                 except: pass
-                                if isinstance(res, dict):
-                                    tr = res.get("treatment_result") or res.get("execution_results") or res.get("field_reports") or {}
-                                    if tr:
-                                        st.success("Approved — agent completed its work.")
-                                    else:
-                                        st.success("Decision recorded — agent continued.")
-                                else:
-                                    st.success("Decision recorded.")
-                            # task will vanish from pending on rerun
-                            st.rerun()
-                        except Exception as e:
-                            st.error("Could not resume. Please try again.")
-                            # still try to mark task so it vanishes if resume partially failed
-                            try: complete_task(tid, decision, note + " (resume error)")
-                            except: pass
+                        
+                        st.button("Submit Field Decisions", type="primary", on_click=submit_field_decisions, key=f"submit_{t['task_id']}")
+                    else:
+                        # Original single decision UI for other graphs
+                        decision = st.radio("Decision", ["approve","reject"], horizontal=True, key=f"decision_{t['task_id']}")
+                        note = st.text_area("Comment (optional)", placeholder="Reason for decision...", key=f"note_{t['task_id']}")
+                        
+                        def submit_decision():
+                            try:
+                                with st.spinner("Processing decision and resuming agent..."):
+                                    res = sync_resume(t["graph_id"], t["run_id"], decision, note)
+                                    complete_task(t["task_id"], decision, note)
+                                    st.session_state.last_graph_run = t["run_id"]
+                                    st.session_state.chat_hist.append(("assistant", _resume_message(t["graph_id"], res)))
+                                    st.session_state.decision_submitted = True
+                                    st.success("Decision recorded — agent resumed.")
+                            except Exception as e:
+                                st.error(f"Could not resume: {e}")
+                                try:
+                                    complete_task(t["task_id"], decision, note)
+                                except: pass
+                        
+                        st.button("Submit Decision", type="primary", on_click=submit_decision, key=f"submit_{t['task_id']}")
                 else:
                     st.info(f"Completed: {t['decision']} — {t['decision_note'] or 'no comment'}")
 

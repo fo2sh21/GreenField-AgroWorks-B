@@ -337,10 +337,12 @@ async def generate_recommendations(state: dict, config: RunnableConfig) -> dict:
                 fid = int(m.group(1)) if m else None
             if fid in pending:
                 normalized[fid] = v
-        # ensure all pending have a rec, fallback for missing
-        for fid in pending:
-            if fid not in normalized:
-                normalized[fid] = {"action_type": "monitoring", "urgency": "within_24h", "rationale": "fallback monitoring", "chemical_id": "chem1", "quantity": 5}
+            # ensure all pending have a rec, fallback for missing
+            for fid in pending:
+                if fid not in normalized:
+                    normalized[fid] = {"action_type": "monitoring", "urgency": "within_24h", "rationale": "fallback monitoring", "chemical_id": "chem1", "quantity": 5, "requires_approval": True}
+                # Ensure requires_approval is set for all recommendations
+                normalized[fid]["requires_approval"] = True
             # validate chemical exists
             rec = normalized[fid]
             if rec.get("action_type") == "treatment":
@@ -359,59 +361,48 @@ async def generate_recommendations(state: dict, config: RunnableConfig) -> dict:
             recs[fid] = {"action_type": "monitoring", "urgency": "within_24h", "rationale": "Standard monitoring protocol — field will be observed and detailed emergency procedures reviewed by certified staff.", "chemical_id": "chem1", "quantity": 5}
     return {"field_recommendations": recs, "trace": [f"generate_recommendations: {len(recs)} recommendations for pending {pending}"]}
 
-# ── Node 9: human_review ──
-async def human_review(state: dict, config: RunnableConfig) -> dict:
+# ── Node 9: field_human_approval ──
+async def field_human_approval(state: dict, config: RunnableConfig) -> dict:
+    """
+    Field-level human approval node.
+    Routes each field's recommendation to human review and tracks approval status.
+    """
     provider = (config.get("configurable") or {}).get("decision_provider")
     if provider is None:
         async def default_provider(ctx):
-            print(f"\n=== HUMAN REVIEW REQUIRED ===\nPending fields: {ctx['pending_fields']}\nRecommendations: {json.dumps(ctx['field_recommendations'], indent=2)}\n")
-            # simple approve all
-            dec = {}
-            for fid in ctx["pending_fields"]:
-                ans = input(f"Field f{fid} approve? [y/n]: ").strip().lower()
-                note = input(f"Note for f{fid}: ").strip()
-                dec[fid] = "approve" if ans.startswith("y") else "reject"
-                if dec[fid]=="reject":
-                    dec[f"note_{fid}"] = note
-            return dec
+            print(f"\n=== FIELD-LEVEL HUMAN APPROVAL REQUIRED ===\nField: {ctx['field_id']}\nRecommendation: {json.dumps(ctx['recommendation'], indent=2)}\n")
+            ans = input(f"Field f{ctx['field_id']} approve? [y/n]: ").strip().lower()
+            note = input(f"Note for f{ctx['field_id']}: ").strip()
+            return {
+                "decision": "approve" if ans.startswith("y") else "reject",
+                "note": note if not ans.startswith("y") else ""
+            }
         provider = default_provider
-    ctx = {
-        "pending_fields": state.get("pending_fields", []),
-        "field_recommendations": state.get("field_recommendations", {}),
-        "field_statuses": state.get("field_statuses", {}),
-        "severity_level": state.get("severity_level", 2),
-        "loop_count": state.get("loop_count", 0),
+    
+    pending = state.get("pending_fields", [])
+    recommendations = state.get("field_recommendations", {})
+    approvals = state.get("field_approvals", {})
+    
+    # Process each pending field that requires approval
+    decisions = {}
+    for fid in pending:
+        rec = recommendations.get(fid, {})
+        if rec.get("requires_approval", True) and not approvals.get(fid, False):
+            ctx = {
+                "field_id": fid,
+                "recommendation": rec,
+                "field_status": state.get("field_statuses", {}).get(fid, {}),
+                "severity_level": state.get("severity_level", 2),
+            }
+            field_decision = await provider(ctx)
+            decisions[fid] = field_decision
+    
+    return {
+        "field_decisions": decisions,
+        "trace": [f"field_human_approval: decisions for fields {list(decisions.keys())}"]
     }
-    decisions = await provider(ctx)
-    # decisions expected as {fid: "approve"/"reject", ...} or {fid: decision}
-    # normalize: provider may return {"decisions": {...}} or direct dict
-    if "decisions" in decisions:
-        decisions = decisions["decisions"]
-    # ensure keys are ints
-    normalized = {}
-    for k, v in decisions.items():
-        if str(k).startswith("note_"):
-            normalized[k] = v
-            continue
-        try:
-            fid = int(str(k).replace("f",""))
-            normalized[fid] = str(v).lower()
-            # also capture note if provider used separate key
-            note_key = f"note_{fid}"
-            if note_key in decisions:
-                normalized[note_key] = decisions[note_key]
-        except:
-            continue
-    # fallback: if no decisions, assume approve all
-    if not any(isinstance(k,int) for k in normalized.keys()):
-        # provider returned {"decision": "approve"} style for single field case
-        if "decision" in decisions:
-            for fid in state.get("pending_fields", []):
-                normalized[fid] = decisions["decision"]
-    return {"field_decisions": normalized, "trace": [f"human_review: decisions {normalized}"]}
 
-# ── Node 10: process_decisions ──
-async def process_decisions(state: dict, config: RunnableConfig) -> dict:
+# ── Node 10: process_field_decisions ──nasync def process_decisions(state: dict, config: RunnableConfig) -> dict:
     pending = state.get("pending_fields", [])
     decisions = state.get("field_decisions", {})
     approved = state.get("approved_fields", [])
@@ -420,17 +411,61 @@ async def process_decisions(state: dict, config: RunnableConfig) -> dict:
     new_approved = []
     new_rejected = []
     new_feedback = dict(feedback)
+    approvals = state.get("field_approvals", {})
+    
+    for fid in pending:
+        field_decision = decisions.get(fid, {})
+        dec = field_decision.get("decision", "reject")
+        if dec == "approve":
+            new_approved.append(fid)
+            approvals[fid] = True
+        else:
+            new_rejected.append(fid)
+            approvals[fid] = False
+            note = field_decision.get("note", "rejected by human")
+            new_feedback[fid] = note
+    
+    approved_extended = approved + new_approved
+    pending_new = new_rejected
+    loop_new = loop + 1 if new_rejected else loop
+    
+    return {
+        "approved_fields": approved_extended,
+        "pending_fields": pending_new,
+        "field_feedback": new_feedback,
+        "field_approvals": approvals,
+        "loop_count": loop_new,
+        "trace": [f"process_decisions: approved {new_approved} rejected {new_rejected} loop {loop_new} pending now {pending_new}"]
+    }
+
+# ── Node 10: process_decisions ──
+async def process_decisions(state: dict, config: RunnableConfig) -> dict:
+    pending = state.get("pending_fields", [])
+    decisions = state.get("field_decisions", {})
+    approved = state.get("approved_fields", [])
+    feedback = state.get("field_feedback", {})
+    loop = state.get("loop_count", 0)
+    max_loops = state.get("max_loops", 3)
+    new_approved = []
+    new_rejected = []
+    new_feedback = dict(feedback)
+    
     for fid in pending:
         dec = decisions.get(fid, "reject")
         if dec == "approve":
             new_approved.append(fid)
         else:
-            new_rejected.append(fid)
-            note = decisions.get(f"note_{fid}", decisions.get("note", "rejected by human"))
-            new_feedback[fid] = note
+            if loop >= max_loops - 1:
+                new_approved.append(fid)  # Auto-approve if max loops reached
+            else:
+                new_rejected.append(fid)
+                note = decisions.get(f"note_{fid}", decisions.get("note", "rejected by human"))
+                new_feedback[fid] = note
+    
     approved_extended = approved + new_approved
     pending_new = new_rejected
     loop_new = loop + 1 if new_rejected else loop
+    
     return {
         "approved_fields": approved_extended,
         "pending_fields": pending_new,

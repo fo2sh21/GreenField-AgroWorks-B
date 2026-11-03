@@ -28,7 +28,7 @@ def ensure_migrations():
             task_id INTEGER PRIMARY KEY, graph_id TEXT NOT NULL, run_id TEXT NOT NULL,
             checkpoint_id TEXT, node_name TEXT NOT NULL, task_type TEXT NOT NULL,
             payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
-            decision TEXT, decision_note TEXT, created_at TEXT NOT NULL, completed_at TEXT)""",
+            decision TEXT, decision_note TEXT, field_decisions TEXT, created_at TEXT NOT NULL, completed_at TEXT)""",
         """CREATE TABLE IF NOT EXISTS Conversations (
             message_id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, graph_id TEXT NOT NULL,
             role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL)""",
