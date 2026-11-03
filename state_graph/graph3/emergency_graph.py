@@ -13,7 +13,7 @@ from state_graph.graph3.emergency_nodes import (
     retrieve_emergency_procedures,
     initialize_tracking,
     generate_recommendations,
-    human_review,
+    field_human_approval,
     process_decisions,
     force_resolve,
     execute_approved,
@@ -23,9 +23,21 @@ from state_graph.graph3.emergency_nodes import (
 def route_after_process(state: dict) -> str:
     pending = state.get("pending_fields", [])
     loops = state.get("loop_count", 0)
+    max_loops = state.get("max_loops", 3)
+    approvals = state.get("field_approvals", {})
+    
+    # Check if all pending fields have been approved
+    all_approved = True
+    for fid in pending:
+        if not approvals.get(fid, False):
+            all_approved = False
+            break
+    
+    if all_approved and pending:
+        return "execute_approved"
     if not pending:
         return "execute_approved"
-    if loops >= 3:
+    if loops >= max_loops:
         return "force_resolve"
     return "generate_recommendations"
 
@@ -47,7 +59,7 @@ def build_graph3(checkpointer=None):
         ("retrieve_emergency_procedures", retrieve_emergency_procedures),
         ("initialize_tracking", initialize_tracking),
         ("generate_recommendations", generate_recommendations),
-        ("human_review", human_review),
+        ("field_human_approval", field_human_approval),
         ("process_decisions", process_decisions),
         ("force_resolve", force_resolve),
         ("execute_approved", execute_approved),
@@ -63,8 +75,8 @@ def build_graph3(checkpointer=None):
     g.add_edge("check_chemical_exposure", "retrieve_emergency_procedures")
     g.add_edge("retrieve_emergency_procedures", "initialize_tracking")
     g.add_edge("initialize_tracking", "generate_recommendations")
-    g.add_edge("generate_recommendations", "human_review")
-    g.add_edge("human_review", "process_decisions")
+    g.add_edge("generate_recommendations", "field_human_approval")
+    g.add_edge("field_human_approval", "process_decisions")
     g.add_conditional_edges("process_decisions", route_after_process, {
         "generate_recommendations": "generate_recommendations",
         "force_resolve": "force_resolve",
@@ -74,10 +86,10 @@ def build_graph3(checkpointer=None):
     g.add_edge("execute_approved", "generate_reports")
     g.add_edge("generate_reports", END)
     if checkpointer is not None:
-        return g.compile(checkpointer=checkpointer, interrupt_before=["human_review"])
+        return g.compile(checkpointer=checkpointer, interrupt_before=["field_human_approval"])
     try:
         from state_graph.checkpointer import get_sync_checkpointer
-        return g.compile(checkpointer=get_sync_checkpointer(), interrupt_before=["human_review"])
+        return g.compile(checkpointer=get_sync_checkpointer(), interrupt_before=["field_human_approval"])
     except Exception:
         return g.compile()
 

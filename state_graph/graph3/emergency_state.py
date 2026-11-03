@@ -30,12 +30,14 @@ class Graph3State(TypedDict, total=False):
     field_recommendations: dict
     field_decisions: dict
     field_feedback: dict
+    field_approvals: dict[int, bool]  # Track approval status per field
 
     # ── Tracking ──
     pending_fields: list[int]
     approved_fields: list[int]
     executed_fields: list[int]
     loop_count: int
+    max_loops: int
 
     # ── Execution ──
     execution_results: dict
@@ -67,10 +69,12 @@ def initial_state3(emergency_report: str) -> dict:
         "field_recommendations": {},
         "field_decisions": {},
         "field_feedback": {},
+        "field_approvals": {},
         "pending_fields": [],
         "approved_fields": [],
         "executed_fields": [],
         "loop_count": 0,
+        "max_loops": 3,
         "execution_results": {},
         "episodic_stored": False,
         "semantic_stored": False,

@@ -272,7 +272,10 @@ async def human_approval(state: dict, config: RunnableConfig) -> dict:
     # if reject, bump loop and store feedback for next supervisor iteration
     if verdict == "reject":
         loop = state.get("loop_count", 0) + 1
+        max_loops = state.get("max_loops", 3)
         feedback = [f"human rejected: {note or 'no reason'}"]
+        if loop >= max_loops:
+            return {"human_decision": "approve", "decision_note": f"Auto-approved after {loop} rejections: {note}", "loop_count": loop, "rejection_feedback": feedback, "trace": [f"human_approval: AUTO-APPROVED after {loop} loops note={note[:60]}"]}
         return {"human_decision": verdict, "decision_note": note, "loop_count": loop, "rejection_feedback": feedback, "trace": [f"human_approval: {verdict.upper()} note={note[:60]} -> loop {loop}"]}
     return {"human_decision": verdict, "decision_note": note, "trace": [f"human_approval: {verdict.upper()} note={note[:60]}"]}
 
@@ -328,20 +331,28 @@ async def store_outcomes(state: dict, config: RunnableConfig) -> dict:
 # ── Routers ──
 def route_after_quality_check(state: dict) -> str:
     qc = state.get("quality_check", {})
-    if not qc.get("passed", True):
+    passed = qc.get("passed", True)
+    issues = qc.get("issues", [])
+    loop_count = state.get("loop_count", 0)
+    max_loops = state.get("max_loops", 3)
+    
+    if not passed:
+        if loop_count >= max_loops:
+            return "generate_reports"
         return "supervisor"
     # if passed but has issues that need review, go to human
-    if qc.get("issues"):
+    if issues:
         return "human_approval"
     # passed clean -> generate
     return "generate_reports"
 
 def route_after_human_approval(state: dict) -> str:
     dec = state.get("human_decision", "")
-    loops = state.get("loop_count", 0)
+    loop_count = state.get("loop_count", 0)
+    max_loops = state.get("max_loops", 3)
     if dec == "approve":
         return "generate_reports"
-    if loops >= 3:
+    if loop_count >= max_loops:
         return "generate_reports"
     return "supervisor"
 

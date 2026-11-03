@@ -12,10 +12,12 @@ def list_tasks(status="pending"):
         cur.execute("SELECT * FROM HITLTasks WHERE status=? ORDER BY created_at DESC", (status,))
     rows = [dict(r) for r in cur.fetchall()]
     conn.close()
-    # try to JSON-decode payload
+    # try to JSON-decode payload and field_decisions
     for r in rows:
         try: r["payload_decoded"] = json.loads(r["payload"])
         except: r["payload_decoded"] = {"raw": r["payload"]}
+        try: r["field_decisions"] = json.loads(r["field_decisions"]) if r.get("field_decisions") else None
+        except: r["field_decisions"] = None
     return rows
 
 def get_task(task_id: int):
@@ -28,22 +30,46 @@ def get_task(task_id: int):
     d = dict(row)
     try: d["payload_decoded"] = json.loads(d["payload"])
     except: d["payload_decoded"] = {"raw": d["payload"]}
+    try: d["field_decisions"] = json.loads(d["field_decisions"]) if d.get("field_decisions") else None
+    except: d["field_decisions"] = None
     return d
 
-def create_hitl_task(graph_id: str, run_id: str, node_name: str, payload: dict) -> int:
+def create_hitl_task(graph_id: str, run_id: str, node_name: str, payload: dict, field_decisions: dict = None) -> int:
     conn = get_conn(); cur = conn.cursor()
     now = datetime.datetime.utcnow().isoformat()
-    cur.execute("INSERT INTO HITLTasks (graph_id, run_id, checkpoint_id, node_name, task_type, payload, status, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                (graph_id, run_id, payload.get("checkpoint_id"), node_name, "human_approval", json.dumps(payload, default=str), "pending", now))
+    cur.execute("INSERT INTO HITLTasks (graph_id, run_id, checkpoint_id, node_name, task_type, payload, status, created_at, field_decisions) VALUES (?,?,?,?,?,?,?,?,?)",
+                (graph_id, run_id, payload.get("checkpoint_id"), node_name, "human_approval", json.dumps(payload, default=str), "pending", now, json.dumps(field_decisions) if field_decisions else None))
     tid = cur.lastrowid
     conn.commit(); conn.close()
     return tid
 
-def complete_task(task_id: int, decision: str, note: str = ""):
+def complete_task(task_id: int, decision: str, note: str = "", field_decisions: dict = None):
     conn = get_conn(); cur = conn.cursor()
     now = datetime.datetime.utcnow().isoformat()
-    cur.execute("UPDATE HITLTasks SET status='completed', decision=?, decision_note=?, completed_at=? WHERE task_id=?", (decision, note, now, task_id))
+    cur.execute("UPDATE HITLTasks SET status='completed', decision=?, decision_note=?, completed_at=?, field_decisions=? WHERE task_id=?", 
+                (decision, note, now, json.dumps(field_decisions) if field_decisions else None, task_id))
     conn.commit(); conn.close()
+
+def _resume_summary(graph_id: str, result: dict) -> str:
+    if not isinstance(result, dict):
+        return f"{graph_id} resumed."
+    if graph_id == "graph1":
+        rec = result.get("recommendation") or {}
+        if isinstance(rec, dict) and rec.get("chemical_id"):
+            return f"Graph 1 resumed — apply {rec.get('chemical_id')} × {rec.get('quantity_to_use', '')} to {rec.get('field_id', '')}."
+        return "Graph 1 resumed after admin approval."
+    if graph_id == "graph2":
+        audit = result.get("audit_summary") or {}
+        if isinstance(audit, dict) and audit.get("overall_status"):
+            return f"Graph 2 resumed — audit status: {audit.get('overall_status')}."
+        return "Graph 2 resumed after admin approval."
+    if graph_id == "graph3":
+        sev = result.get("severity_level", "")
+        recs = result.get("field_recommendations") or {}
+        if isinstance(recs, dict) and recs:
+            return f"Graph 3 resumed — Level {sev} emergency with {len(recs)} field recommendations completed."
+        return f"Graph 3 resumed — Level {sev} emergency completed."
+    return f"{graph_id} resumed."
 
 def get_checkpoint_state(run_id: str):
     # read from checkpoints.db via langgraph sqlite saver
@@ -126,6 +152,18 @@ async def resume_graph(graph_id: str, run_id: str, decision: str, note: str):
                     try: graph.update_state(cfg, update)
                     except: pass
                 result = await graph.ainvoke(None, cfg)
+        try:
+            from services.db import get_conn
+            conn = get_conn()
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT INTO Conversations (run_id, graph_id, role, content, created_at) VALUES (?,?,?,?,?)",
+                (run_id, graph_id, "assistant", _resume_summary(graph_id, result), datetime.datetime.utcnow().isoformat()),
+            )
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
         return result
     finally:
         await client.stop()

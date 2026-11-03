@@ -14,9 +14,6 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from contextlib import asynccontextmanager
-from typing import AsyncIterator
-
 try:
     from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver  # type: ignore
 
@@ -52,15 +49,20 @@ def get_sync_checkpointer():
     return None
 
 
-@asynccontextmanager
-async def get_checkpointer():
-    """Async checkpointer for runner/tests that want an explicit context."""
+class _NullAsyncContext:
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+def get_checkpointer():
+    """Async checkpointer factory for runner/tests that want an explicit context."""
     if _HAS_SQLITE and AsyncSqliteSaver is not None:
         try:
-            async with AsyncSqliteSaver.from_conn_string(_DB_PATH) as saver:
-                yield saver
-                return
+            return AsyncSqliteSaver.from_conn_string(_DB_PATH)
         except Exception:
             pass
     # fallback: no persistence
-    yield None
+    return _NullAsyncContext()
